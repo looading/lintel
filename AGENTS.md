@@ -45,6 +45,14 @@ Scope searches to these directories. `vendor/iced` contains the pinned public so
 - Keep `lintel.project.json`, public examples and docs aligned when changing a public entry point, feature or CLI command. Version machine contracts before breaking their shape.
 - Do not stage, commit, publish, create remotes or send external messages unless the user requested it.
 
+## Project image theme
+
+Use Lintel's hand-drawn style by default when creating or redesigning project images. Use `docs/assets/lintel-architecture.png` from the framework root as the visual reference. Preserve the original appearance of screenshots and validation captures.
+
+- Use warm ivory paper with subtle grain. Apply pastel blue, green, lavender and orange with fine diagonal colored-pencil hatching. Keep the shading light around text.
+- Hand-letter titles and labels with natural variation in stroke weight and baseline. Use thin, slightly irregular ink outlines, light retracing on major boundaries, and a short orange pencil underline beneath the main title. Copy technical identifiers exactly.
+- For diagrams, prefer a landscape 16:10 layout with generous whitespace and arrows that stay clear of labels. Show system and process boundaries explicitly. When both are present, use solid black arrows for runtime relationships and dashed orange arrows for build and release relationships.
+
 ## Verify the actual change
 
 Select checks from the affected code; do not run the full workspace by default. Reuse passed results when source, dependencies and configuration are unchanged. Do not clean caches, change RUSTFLAGS or switch target directories to guess at a failure. Keep one Cargo process per checkout/target.

@@ -1,35 +1,40 @@
 # Lintel
 
-Lintel 是一个基于 Rust、winit、iced 和 CEF 的桌面应用框架，提供原生 UI、混合 WebView、多窗口和按需系统服务。业务通过统一的 `lintel` 入口组织状态、消息和异步任务，再按需要装配插件与服务。
-
-项目同时面向 AI 开发协作和应用工具调用设计：机器可读目录描述入口与能力，协作指南明确源码和验证边界，可选 `agent` 运行时把已授权的业务工具接入现有任务生命周期。
-
-项目提供独立的运行时、窗口路由、插件管理和 CEF WebView 实现。自有 crate 使用 `lintel-` 前缀，Rust 内部引用使用 `lintel_`。
-
-基础能力的公共接口、插件接入和平台范围见[基础能力说明](docs/capabilities.md)。多窗口使用 `multi_window` 与 `WindowManager`，混合应用可在同一个 CEF 运行时配置多个本地页面。`desktop`、`services`、`sqlite`、`updater`、`crash-reporting`、`crash-reports` 和 `multiprocess` 都是按需 feature。
+Lintel 是一个 Rust 桌面应用框架。默认使用 iced、winit 和 wgpu 构建原生界面，按需启用 CEF 嵌入 Web 页面。两种应用都通过 `lintel` 接入同一套窗口、插件和任务生命周期。项目同时提供桌面系统集成、独立业务进程和应用发行工具。
 
 ## crates.io 包名
 
-框架的注册表包名为 `lintel-framework`，Rust 库和业务代码中的接入名为 `lintel`：
+在 Cargo 中将注册表包 `lintel-framework` 引用为 `lintel`。
 
 ```toml
 [dependencies]
 lintel = { package = "lintel-framework", version = "0.1" }
 ```
 
-发布状态、补丁依赖与版本顺序见 [发布说明](docs/publishing.md)。独立能力包可以按需使用，不要求应用启用全部功能。
+首发验收记录对应框架 `0.1.1` 和 CLI `0.1.0`。`crash-reports` 插件与 `--crash-uploader`、`--snapshot-helper` 是 `v0.1.1` 标签之后的源码能力。 [发布说明](docs/publishing.md#release-acceptance--2026-11-20)
 
 ## 架构概览
 
-![Lintel 桌面应用框架手绘架构图](docs/assets/lintel-architecture.png)
+![Lintel 逻辑架构，包含应用入口、主进程运行时与按需服务、独立进程和构建发行工具](docs/assets/lintel-architecture.png)
 
-- **业务入口**：原生应用使用 `application` 或 `multi_window`，保留 `State / Message / update / view`；Web 业务使用 `webview_app`，通过 JS Bridge 调用 Rust 命令。
-- **运行时与窗口**：`AppBuilder` 装配主线程事件循环、Tokio 和共享 `AppContext`；`PluginManager` 管理插件生命周期，`ServiceStore` 提供类型化服务。窗口操作队列与程序 `Create / Update / Close` FIFO 分别处理窗口命令和有序程序分发。
-- **内容合成**：原生 iced 控件与 CEF WebView 共享窗口内容合成路径，CEF 通过 OSR 提供帧或纹理，多窗口由现有 winit/iced 链路承载。
-- **按需能力**：桌面交互、存储、网络、SQLite、诊断、崩溃报告和更新 SDK 按需启用。原生对象由对应宿主持有，业务通过服务接口和普通消息调用。
-- **构建与发行**：`lintel CLI` 和 `lintel-build` 负责模板、构建、打包及签名；独立 installer/updater helper 在受控交接后处理安装、替换和重启。
+- **应用与渲染**。原生应用通过 `State`、`Message`、`update` 和 `view` 驱动 iced。Web 页面通过 JS Bridge 调用宿主登记的 Rust 命令，CEF 将离屏帧或纹理交给 iced 与 wgpu 合成。
+- **主进程运行时**。`AppBuilder` 装配主线程事件循环、窗口管理、Tokio 和 `AppContext`。`PluginManager` 按注册顺序启动插件，业务通过 `AppContext` 获取类型化服务。受管异步任务归属应用、窗口或页面，随对应作用域关闭而取消。 [运行时与生命周期](docs/runtime.md)
+- **独立进程与发行**。CEF 管理自身的 Renderer、GPU 等子进程，Lintel 监管通过 Mojo 接入的业务 worker。崩溃捕获、快照、上传和安装更新按配置使用各自的助手。`lintel` CLI 与 `lintel-build` 负责生成工程、构建和装配成品包。
 
-图中展示逻辑分层，具体平台支持与已验收范围见[基础能力说明](docs/capabilities.md)；运行时、插件和任务清理约定见[生命周期文档](docs/runtime.md)。
+## 功能一览
+
+| 能力 | 接入方式 | 提供的功能 |
+| --- | --- | --- |
+| 原生 UI 与窗口 | `public-iced` 默认启用 | `application`、`multi_window`、可失败的上下文初始化、窗口控制和关闭拦截 |
+| 混合 WebView | `public-cef`（兼容名称 `webview-cef`） | 内嵌本地页面、多窗口独立会话、类型化同步和异步命令、窗口授权、超时和取消、渲染故障事件与重载 |
+| 桌面系统集成 | `desktop`、`linux-desktop` | 菜单、托盘、全局快捷键、剪贴板、对话框、通知、打开文件或 URL、系统凭据、协议激活、单实例和 AccessKit 无障碍 |
+| 存储、网络与诊断 | `services`、`sqlite` | 配置 Store、目录授权的文件访问、来源受限的 GET 和下载、可选 SHA-256 校验、轮转日志、UI 心跳和诊断导出、SQLite 事务迁移 |
+| 崩溃捕获与报告 | `crash-reporting`、`crash-reports`、CEF Crashpad | 本地致命崩溃捕获、报告导入和查询、按策略上传，macOS arm64 原生宿主可抓取非致命快照 |
+| 多进程业务服务 | `multiprocess` | Mojo 类型化 IPC、服务发现与显式授权、就绪与有限重启、退出回收 |
+| 应用工具执行 | `agent` | 类型化工具注册、显式授权、按会话过滤的工具目录、有界执行、进度、超时和取消 |
+| 构建、发行与更新 | `lintel` CLI、`lintel-build`、`updater` | 项目模板、原生库管理、构建运行、打包与签名、签名更新、macOS 公证、Windows 离线分发 |
+
+除默认原生 UI 外，其余 feature 按应用需要启用。完整接口与平台边界见 [基础能力说明](docs/capabilities.md) 和 [机器可读目录](lintel.project.json)。
 
 ## AI native 与开发协作
 
@@ -58,7 +63,9 @@ lintel --help
 
 需要在框架 checkout 中开发 CLI 时，可在仓库根目录运行 `cargo +stable install --path crates/lintel-cli --locked`。
 
-CLI 使用独立的 Cargo 锁文件。从源码安装时会把原生模板、混合模板以及公开依赖配置下的框架源码装入 Rust 二进制。安装后的 `lintel new` 可直接从空目录运行，生成应用通过项目内的 `.lintel/framework` 相对路径使用随包源码。应用继续使用框架锁定的 Rust 工具链，并从公开 Git 仓库和 crates.io 解析第三方依赖。需要用某个本地 checkout 开发框架时，可显式传 `lintel new --lintel-path /path/to/lintel`。
+CLI 使用独立的 Cargo 锁文件，内置项目模板和公开依赖配置下的框架源码。`lintel new` 在 macOS 上生成工程，提供 `native`（默认）、`webview`、`multiprocess`、`webview-multiprocess` 和实验性的 `windows-webview` 五个模板。`windows-webview` 在 macOS 上生成面向 Windows 的工程源码。
+
+目标可为新目录或空目录。生成的应用通过 `.lintel/framework` 使用随包源码，沿用锁定的 Rust 工具链，并从公开 Git 仓库和 crates.io 解析第三方依赖。也可用 `lintel new --lintel-path /path/to/lintel` 指定本地 checkout。
 
 便携源码包保留 iced 的上游许可证。CEF 打包会从官方分发目录或已校验的下载归档复制许可和第三方声明文件。Lintel 自有代码使用 [MIT 许可证](LICENSE)，复用组件保留各自的上游许可证与声明。
 
@@ -160,7 +167,7 @@ lintel run --cef-path /trusted/cef143 --mojo-runtime /trusted/mojo/libmojo_rs_na
 
 需要查询报告、抓取当前应用的非致命快照或提交上传时，启用 `crash-reports`，在应用 builder 上调用 `.crash_reports(config)`。配置类型 `CrashReportsConfig` 和服务 `CrashReports` 都位于 `lintel::crash_reports`。应用从 `AppContext` 取得服务，在异步任务中按报告 ID 查询状态或提交上传。报告可以来自原生宿主、CEF 或应用指定的 Mojo worker 目录。见 [接入与平台范围](docs/capabilities.md#崩溃报告插件) 和 [crash_reports.rs](examples/crash_reports.rs)。
 
-致命捕获在启动时配置。默认上传策略是 `ManualOnly`，配置 HTTPS 接收端后才可提交。使用 `lintel bundle` 或 `lintel run` 时，按需用 `--crash-uploader PATH` 指定上传进程，用 `--snapshot-helper PATH` 指定一次性快照助手。原生与 CEF 的致命捕获继续使用各自的打包选项。
+致命捕获在启动时配置。默认上传策略是 `ManualOnly`，配置 HTTPS 接收端后才可提交。从当前源码构建 CLI 后，可在 `lintel bundle` 或 `lintel run` 中用 `--crash-uploader PATH` 指定上传进程，用 `--snapshot-helper PATH` 指定一次性快照助手。原生与 CEF 的致命捕获使用各自的打包选项。
 
 在 macOS arm64 的源码 checkout 中，可打开示例窗口生成本地快照。
 
@@ -175,7 +182,7 @@ cargo run --locked --features crash-reports --example crash_reports -- "$data_di
 
 原生 builder 的 `.accessibility()` 配合 `lintel::a11y` helpers，可把按钮、输入框、复选框等的真实语义和动作接到普通业务消息。自定义控件通过 `a11y::semantic(key, label, role, content).on_action(...)` 显式接入，保留自己的布局与绘制。支持 Tab、原生 Focus/Click/SetValue、禁用项和安全输入；密码值不进入语义快照。示例见 [accessibility.rs](examples/accessibility.rs)。
 
-Linux 后端通过 `linux-desktop` 或三个独立 feature 选择 SNI 托盘、X11 快捷键、Wayland portal 快捷键。托盘复用 MenuSpec，不额外运行 GTK loop；portal 绑定仅由业务显式操作发起。协议测试与 Linux target 编译已记录，真实桌面验收边界见 [Linux 后端](crates/lintel-desktop/docs/linux-backends.md)。
+`linux-desktop` 同时启用 SNI 托盘、X11 快捷键和 Wayland portal 快捷键，也可以分别选择 `linux-tray`、`linux-x11-shortcuts` 和 `linux-portal-shortcuts`。托盘复用 `MenuSpec`，不额外运行 GTK 事件循环。portal 绑定由业务显式操作发起。 [Linux 后端](crates/lintel-desktop/docs/linux-backends.md)
 
 跨平台应用内菜单使用 `menu::menu_bar(&state.menu, Message::Menu, content)`，复用 `MenuSpec`，勾选结果由业务 update 回写。支持子菜单、键盘、长菜单滚动和关闭后恢复输入。启用已有 `.accessibility()` 即可导出菜单栏、菜单项、勾选/禁用状态和真实布局；原生辅助动作仍进入普通 Message。示例见 [client_menubar.rs](examples/client_menubar.rs)，平台动作差异见[菜单无障碍说明](docs/menu-accessibility.md)。
 
@@ -329,11 +336,19 @@ WebView 构建需要匹配的官方 CEF SDK。可以通过 CLI 的 `--cef-path` 
 
 ## 验证范围
 
+| 平台 | 已有验证 | 仍需实机或发行环境验收 |
+| --- | --- | --- |
+| macOS arm64 | 原生和多窗口 UI、部分桌面服务与无障碍操作、CEF 绘制和故障恢复、本地 ad-hoc 签名下的 Hardened Runtime 与 CEF 沙箱、Mojo 联合运行、原生崩溃与本地快照 | Developer ID 发行签名、Apple 公证，以及屏幕阅读器语音、可见通知、剪贴板写入和全局快捷键实际递送 |
+| Windows | 原生框架与桌面后端的交叉检查、安装更新模型、离线签名目录验证。实验性 CEF 路径已有 API_ONLY 检查和官方 SDK 归档校验 | 原生桌面与安装更新实跑、Authenticode 发行验收、CEF 实际链接与加载、沙箱和成品打包 |
+| Linux | x86_64 GNU 原生目标检查，SNI 托盘、X11 和 Wayland portal 快捷键的协议或逻辑测试 | 真实桌面会话、无障碍 provider、Secret Service 及系统交互验收 |
+
+CEF、CLI 应用打包和自更新安装目前面向 macOS 与 Windows。Linux 可通过 Cargo 构建原生应用。具体范围见 [平台边界](docs/capabilities.md#平台边界)、[CEF 与 Mojo 联合运行](docs/webview-services.md#原生验收与边界) 和 [崩溃报告接入](docs/capabilities.md#崩溃报告插件)。
+
+在框架仓库中可运行依赖检查。
+
 ```bash
 ./scripts/check-dependencies.sh
 ```
-
-运行时与 WebView 沿用已有主线程循环、消息桥接和离屏渲染。原生示例验证多窗口的状态与关闭生命周期，WebView 示例只加载本地演示页。网络图片使用标准 `reqwest`；应用资源页通过受限的本地路径接口选择。
 
 ## 图形依赖
 
@@ -343,5 +358,3 @@ WebView 构建需要匹配的官方 CEF SDK。可以通过 CLI 的 `--cef-path` 
 | winit | 使用公开提交 `48116469`，提供窗口、输入和 URL 事件，主循环继续由 Lintel 管理。 [上游提交](https://github.com/iced-rs/winit/tree/48116469f15d3bc52b5e56bb516694be8882870d) |
 | wgpu | 使用公开 `v28.0.1` 对应提交 `a6d9d325`，为 iced 内容和 CEF 离屏内容合成提供 GPU 资源。 [上游版本](https://github.com/gfx-rs/wgpu/blob/v28.0.1/wgpu/Cargo.toml) |
 | CEF | 使用 `cef-rs` 提交 `348fef2` 与官方 CEF 143 运行时，macOS 沿用 Metal 纹理复制，Windows 采用已有 CPU OSR 路径。 [Metal 修复](https://github.com/tauri-apps/cef-rs/commit/348fef293fd48b053b6157cecc3e05c36d71d0ca) |
-
-macOS arm64 公开成品包已完成本地 ad-hoc 签名和 Hardened Runtime 下的 CEF 沙箱验证。主应用和各 Helper 的 Runtime 签名已核对，主进程、Renderer 与 GPU 的 Runtime 状态经系统查询确认；Renderer/GPU 的 Seatbelt 和拒读检查、WebView 绘制、JS 与 Rust 往返、退出及子进程回收通过。Developer ID 发行签名、Apple 公证和 Windows 运行仍待对应环境验收。
