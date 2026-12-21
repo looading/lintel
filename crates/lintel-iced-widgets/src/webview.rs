@@ -37,7 +37,7 @@ pub use instance::{
   ContextMenuItem, ContextMenuLabels, ContextMenuRequest, InvokeError, JsActor, JsHandler, JsInvocation, WebviewApi,
   WebviewConfig, WebviewRenderMode,
 };
-pub use lifecycle::{ClientLifecyeleImpl, LocalPagePolicy};
+pub use lifecycle::{ClientLifecyeleImpl, LocalPagePolicy, RemoteOriginPolicy};
 pub use preload::PreloadType;
 pub use request::cookie::{CefCookie, get_cookies};
 pub use v8::IcyV8HandlerBuilder;

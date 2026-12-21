@@ -84,12 +84,12 @@ impl WebviewCommandContext {
 
 /// 每个窗口实例独立绑定文档会话，复用的页面蓝图只提供 URL/资源访问策略。
 pub(crate) struct BridgePagePolicy {
-  page: Arc<LocalPagePolicy>,
+  page: Arc<dyn ClientLifecyeleImpl>,
   session: Weak<BridgeSession>,
 }
 
 impl BridgePagePolicy {
-  pub(crate) fn new(page: Arc<LocalPagePolicy>, session: &Arc<BridgeSession>) -> Self {
+  pub(crate) fn new(page: Arc<dyn ClientLifecyeleImpl>, session: &Arc<BridgeSession>) -> Self {
     Self {
       page,
       session: Arc::downgrade(session),

@@ -22,7 +22,10 @@ use crate::{
     self, AnyMessage, Element, IcedAppEvent, IcedApplication, ProgramId, ProgramIdOfMessage, Subscription, Task, window,
   },
   runtime::{AppBuilder, PluginCreator},
-  webview::{CefAction, CefBrowser, CefMessage, LocalPagePolicy, RequestEvent, WebviewConfig, WebviewRenderMode},
+  webview::{
+    CefAction, CefBrowser, CefMessage, ClientLifecyeleImpl, LocalPagePolicy, RemoteOriginPolicy, RequestEvent,
+    WebviewConfig, WebviewRenderMode,
+  },
   webview_bridge::{BridgePagePolicy, BridgeSession, Commands, WebviewCommandContext},
 };
 
@@ -32,6 +35,7 @@ pub fn webview_app() -> WebviewApplication {
     id: None,
     title: "Lintel WebView",
     page: None,
+    remote: None,
     commands: Commands::default(),
     windows: Vec::new(),
     plugins: Vec::new(),
@@ -73,11 +77,48 @@ struct Page {
   html: &'static str,
 }
 
+/// A managed remote web application loaded over http(s), typically a loopback agent host.
+#[derive(Clone, Debug)]
+pub struct RemoteWebPage {
+  url: String,
+  allowed_origins: Vec<String>,
+  partition: Option<String>,
+  persist_session_cookies: bool,
+  document_start_script: Option<String>,
+}
+
+impl RemoteWebPage {
+  /// Stable CEF request-context partition key (mirrors `WebviewConfig.partition_key`).
+  pub fn partition(mut self, key: impl Into<String>) -> Self {
+    self.partition = Some(key.into());
+    self
+  }
+
+  /// Persist cookies/localStorage across launches (default true for remote apps).
+  pub fn persist_session_cookies(mut self, persist: bool) -> Self {
+    self.persist_session_cookies = persist;
+    self
+  }
+
+  /// Additional exact origins allowed to navigate/invoke the bridge.
+  pub fn allow_origin(mut self, origin: impl Into<String>) -> Self {
+    self.allowed_origins.push(origin.into());
+    self
+  }
+
+  /// JavaScript evaluated at document start in the main world before the page scripts.
+  pub fn document_start_script(mut self, script: impl Into<String>) -> Self {
+    self.document_start_script = Some(script.into());
+    self
+  }
+}
+
 /// Configuration for local WebView windows sharing one CEF runtime.
 pub struct WebviewApplication {
   id: Option<String>,
   title: &'static str,
   page: Option<&'static str>,
+  remote: Option<RemoteWebPage>,
   commands: Commands,
   windows: Vec<Page>,
   plugins: Vec<PluginCreator>,
@@ -114,6 +155,31 @@ impl WebviewApplication {
   /// Opens the default window labeled main with this embedded HTML document.
   pub fn local_page(mut self, html: &'static str) -> Self {
     self.page = Some(html);
+    self
+  }
+
+  /// Loads a managed remote web application (http(s)) in the default `main` window.
+  ///
+  /// The URL origin is the sole trusted origin by default; use the returned
+  /// [`RemoteWebPage`] builder (via [`WebviewApplication::remote`]) to add origins, a
+  /// persistent partition, or a document-start script. The bridge is only reachable from
+  /// the allowed origin's main frame.
+  pub fn remote_url(mut self, url: impl Into<String>) -> Self {
+    self.remote = Some(RemoteWebPage {
+      url: url.into(),
+      allowed_origins: Vec::new(),
+      partition: None,
+      persist_session_cookies: true,
+      document_start_script: None,
+    });
+    self
+  }
+
+  /// Replaces the remote-page configuration after [`WebviewApplication::remote_url`].
+  pub fn remote(mut self, configure: impl FnOnce(RemoteWebPage) -> RemoteWebPage) -> Self {
+    if let Some(remote) = self.remote.take() {
+      self.remote = Some(configure(remote));
+    }
     self
   }
 
@@ -335,6 +401,11 @@ impl WebviewApplication {
         },
       );
     }
+    ensure!(
+      self.page.is_none() || self.remote.is_none(),
+      "local_page and remote_url are mutually exclusive"
+    );
+    let remote = self.remote.take();
     validate_pages(&self.windows)?;
     for label in &self.permission_labels {
       ensure!(
@@ -403,6 +474,29 @@ impl WebviewApplication {
             url,
             policy,
             resources: Arc::downgrade(&resources),
+            partition_key: None,
+            persist_session_cookies: false,
+            document_start_script: None,
+          },
+        );
+      }
+      if let Some(remote) = remote {
+        let url = Url::parse(&remote.url).with_context(|| format!("invalid remote_url {:?}", remote.url))?;
+        let mut policy = RemoteOriginPolicy::new(url.clone()).map_err(anyhow::Error::msg)?;
+        for origin in &remote.allowed_origins {
+          let parsed = Url::parse(origin).with_context(|| format!("invalid allowed origin {origin:?}"))?;
+          policy = policy.allow_origin(parsed).map_err(anyhow::Error::msg)?;
+        }
+        blueprints.insert(
+          "main".to_string(),
+          Blueprint {
+            title: self.title,
+            url,
+            policy: Arc::new(policy),
+            resources: Arc::downgrade(&resources),
+            partition_key: remote.partition.clone(),
+            persist_session_cookies: remote.persist_session_cookies,
+            document_start_script: remote.document_start_script.clone(),
           },
         );
       }
@@ -557,8 +651,11 @@ struct WebviewResources {
 struct Blueprint {
   title: &'static str,
   url: Url,
-  policy: Arc<LocalPagePolicy>,
+  policy: Arc<dyn ClientLifecyeleImpl>,
   resources: Weak<WebviewResources>,
+  partition_key: Option<String>,
+  persist_session_cookies: bool,
+  document_start_script: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,6 +887,9 @@ impl WebviewWindows {
           group: self.group.clone(),
           on_event: resources.on_event.clone(),
           finished: false,
+          partition_key: blueprint.partition_key.clone(),
+          persist_session_cookies: blueprint.persist_session_cookies,
+          document_start_script: blueprint.document_start_script.clone(),
         }))
         .map_err(Into::into)
     })
@@ -925,6 +1025,9 @@ struct WebviewWindow {
   group: Arc<WindowGroup>,
   on_event: Option<EventCallback>,
   finished: bool,
+  partition_key: Option<String>,
+  persist_session_cookies: bool,
+  document_start_script: Option<String>,
 }
 
 impl WebviewWindow {
@@ -1151,7 +1254,8 @@ impl IcedApplication for WebviewWindow {
           window_id: *id,
           config: WebviewConfig {
             url: self.url.clone(),
-            persist_session_cookies: false,
+            persist_session_cookies: self.persist_session_cookies,
+            partition_key: self.partition_key.clone(),
             lifecycle: Some(self.policy.clone()),
             ..Default::default()
           },
@@ -1321,6 +1425,9 @@ mod tests {
       url: url.clone(),
       policy: Arc::new(LocalPagePolicy::new(url)),
       resources: Weak::new(),
+      partition_key: None,
+      persist_session_cookies: false,
+      document_start_script: None,
     };
     WindowGroup::new(
       BTreeMap::from([("a".into(), blueprint.clone()), ("b".into(), blueprint)]),
