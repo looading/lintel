@@ -11,6 +11,7 @@ mod browser;
 mod client;
 mod convert;
 mod data;
+mod document_script;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod drag_drop;
 mod error;
@@ -30,6 +31,7 @@ pub mod windows_bootstrap;
 
 pub use browser::{ChromiumGpuInfo, IcyBrowserProcessHandler, IcyCefApp};
 pub use client::{DownloadEvent, RequestEvent};
+pub use document_script::{DocumentStartScript, merge_document_start_scripts};
 pub use error::{CefError, Result};
 pub use init::{BrowserProcessMessage, init_cef, init_cef_with_root_cache, pre_init_cef};
 pub use instance::{
