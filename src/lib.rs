@@ -34,9 +34,9 @@ pub use multi_window::{ContextBoot, MultiWindowBoot};
 pub use multi_window::{MultiWindow, multi_window, multi_window_with_context};
 
 #[cfg(feature = "public-cef")]
-pub use webview_app::{WebviewApplication, WebviewWindowEvent, WebviewWindows, webview_app};
+pub use webview_app::{RemoteWebPage, WebviewApplication, WebviewWindowEvent, WebviewWindows, webview_app};
 #[cfg(feature = "public-cef")]
-pub use webview_bridge::WebviewCommandContext;
+pub use webview_bridge::{ServiceBuilder, WebviewCommandContext};
 
 #[cfg(feature = "desktop")]
 pub use lintel_desktop as desktop;

@@ -649,15 +649,25 @@ pub struct BrowerCreateExtraInfo {
   pub partition_key: String,
   pub preload_type: PreloadType,
   pub device_id: String,
+  /// 文档起始脚本：经 CreateBrowser extra_info 字典跨进程送到渲染进程，
+  /// 在 `RenderProcessHandler::on_context_created`（主帧 V8 上下文、页面脚本之前）求值。
+  pub document_start_script: String,
 }
 
 impl BrowerCreateExtraInfo {
-  pub fn new(app_version: String, partition_key: String, preload_type: PreloadType, device_id: String) -> Self {
+  pub fn new(
+    app_version: String,
+    partition_key: String,
+    preload_type: PreloadType,
+    device_id: String,
+    document_start_script: String,
+  ) -> Self {
     Self {
       app_version,
       partition_key,
       preload_type,
       device_id,
+      document_start_script,
     }
   }
 }
@@ -668,11 +678,13 @@ impl From<&mut DictionaryValue> for BrowerCreateExtraInfo {
     let partition_key = dictionary_string(value, "partition_key");
     let preload_type = PreloadType::from(dictionary_string(value, "preload_type").as_str());
     let device_id = dictionary_string(value, "device_id");
+    let document_start_script = dictionary_string(value, "document_start_script");
     Self {
       app_version,
       partition_key,
       preload_type,
       device_id,
+      document_start_script,
     }
   }
 }
@@ -705,6 +717,10 @@ impl From<BrowerCreateExtraInfo> for Option<DictionaryValue> {
       dict.set_string(
         Some(&"device_id".into()),
         Some(&val.device_id.to_string().as_str().into()),
+      );
+      dict.set_string(
+        Some(&"document_start_script".into()),
+        Some(&val.document_start_script.as_str().into()),
       );
       dict
     })

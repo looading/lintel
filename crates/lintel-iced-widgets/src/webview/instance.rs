@@ -10,7 +10,8 @@ use crate::webview::drag_drop::drop_target_mac;
 #[cfg(target_os = "windows")]
 use crate::webview::drag_drop::{register_browser_drop_target, start_dragging, unregister_browser_drop_target};
 use crate::webview::{
-  WebviewFocusReason, WebviewKeyReason, WebviewSyntheticKey, WebviewUiCommand, WebviewUiStateSnapshot,
+  DocumentStartScript, WebviewFocusReason, WebviewKeyReason, WebviewSyntheticKey, WebviewUiCommand,
+  WebviewUiStateSnapshot, merge_document_start_scripts,
 };
 use crate::{
   circular::Circular,
@@ -2616,6 +2617,7 @@ pub(crate) struct LaunchConfig {
   pub preload: PreloadType,
   pub lifecycle: Option<Arc<dyn ClientLifecyeleImpl>>,
   pub enable_safe_link: bool,
+  pub document_start_scripts: Vec<DocumentStartScript>,
 
   hw_view: Arc<ArcSwapOption<CefView>>,
   popup_view: Arc<ArcSwapOption<CefView>>,
@@ -2634,6 +2636,10 @@ pub struct WebviewConfig {
   pub partition_key: Option<String>,
   pub enable_safe_link: bool,
 
+  /// Scripts evaluated in the main frame before page scripts; source/file entries
+  /// are resolved and concatenated into one document-start source.
+  pub document_start_scripts: Vec<DocumentStartScript>,
+
   pub frame_rate: Option<i32>,
   pub hidden_frame_rate: i32,
   pub context_menu: Option<ContextMenuConfig>,
@@ -2650,6 +2656,17 @@ impl Debug for WebviewConfig {
       .field("frame_rate", &self.frame_rate)
       .field("hidden_frame_rate", &self.hidden_frame_rate)
       .field("context_menu", &self.context_menu.as_ref().map(|_| "configured"))
+      .field(
+        "document_start_scripts",
+        &self
+          .document_start_scripts
+          .iter()
+          .map(|script| match script {
+            DocumentStartScript::Source(source) => format!("<source {} chars>", source.chars().count()),
+            DocumentStartScript::File(path) => path.display().to_string(),
+          })
+          .collect::<Vec<_>>(),
+      )
       .finish()
   }
 }
@@ -2664,6 +2681,7 @@ impl Default for WebviewConfig {
       preload: PreloadType::UnKnown,
       lifecycle: None,
       enable_safe_link: false,
+      document_start_scripts: Vec::new(),
 
       frame_rate: None,
       hidden_frame_rate: 1,
@@ -2694,6 +2712,7 @@ impl CefBrowser {
       popup_view,
       is_gpu_rendering,
       enable_safe_link,
+      document_start_scripts,
 
       frame_rate,
     } = config;
@@ -2793,11 +2812,21 @@ impl CefBrowser {
     tracing::info!(?launch_id, "trying to create browser");
 
     let app_version = lintel_lib_env::LintelEnv::version();
+    // Resolve file-backed scripts and concatenate every entry into one source
+    // that crosses into the renderer via the create-browser extra info.
+    let document_start_script = match merge_document_start_scripts(&document_start_scripts) {
+      Ok(source) => source,
+      Err(error) => {
+        tracing::error!(?error, "failed to prepare document-start scripts; skipping injection");
+        String::new()
+      }
+    };
     let dict = BrowerCreateExtraInfo::new(
       app_version.to_string(),
       partition_key.unwrap_or_default(),
       preload,
       lintel_lib_env::LintelEnv::device_id().to_string(),
+      document_start_script,
     );
 
     let mut dict: Option<DictionaryValue> = dict.into();
@@ -2986,6 +3015,7 @@ impl CefBrowser {
             preload,
             lifecycle,
             enable_safe_link,
+            document_start_scripts,
 
             frame_rate,
             hidden_frame_rate: _,
@@ -3017,6 +3047,7 @@ impl CefBrowser {
             raw_handle,
             session_path,
             enable_safe_link,
+            document_start_scripts,
 
             hw_view: hw_view.clone(),
             popup_view: popup_view.clone(),

@@ -84,12 +84,12 @@ impl WebviewCommandContext {
 
 /// 每个窗口实例独立绑定文档会话，复用的页面蓝图只提供 URL/资源访问策略。
 pub(crate) struct BridgePagePolicy {
-  page: Arc<LocalPagePolicy>,
+  page: Arc<dyn ClientLifecyeleImpl>,
   session: Weak<BridgeSession>,
 }
 
 impl BridgePagePolicy {
-  pub(crate) fn new(page: Arc<LocalPagePolicy>, session: &Arc<BridgeSession>) -> Self {
+  pub(crate) fn new(page: Arc<dyn ClientLifecyeleImpl>, session: &Arc<BridgeSession>) -> Self {
     Self {
       page,
       session: Arc::downgrade(session),
@@ -319,6 +319,78 @@ impl Commands {
     }
     let command = self.entries.get(name).context("LINTEL_UNKNOWN_COMMAND")?;
     Ok(command(WebviewCommandContext::unavailable(), payload, None))
+  }
+}
+
+/// Registers a group of commands under one dotted service namespace.
+///
+/// A method named `info` on the `"device"` service is registered as the command
+/// `device.info` and is reachable from JavaScript via
+/// `lintel.service("device").info(input)`. Services reuse the same versioned
+/// transport, capability checks, timeouts, cancellation and window scoping as
+/// flat [`Commands`]; this is only an ergonomic, namespaced registration layer.
+pub struct ServiceBuilder<'a> {
+  commands: &'a mut Commands,
+  namespace: String,
+}
+
+impl<'a> ServiceBuilder<'a> {
+  pub(crate) fn new(commands: &'a mut Commands, namespace: &str) -> Self {
+    Self { commands, namespace: namespace.to_owned() }
+  }
+
+  fn command_name(&self, method: &str) -> String {
+    format!("{}.{method}", self.namespace)
+  }
+
+  /// Registers a synchronous service method.
+  pub fn method<Request, Response, F>(&mut self, method: &str, handler: F) -> &mut Self
+  where
+    Request: DeserializeOwned + 'static,
+    Response: Serialize + 'static,
+    F: Fn(Request) -> Result<Response> + Send + Sync + 'static,
+  {
+    let name = self.command_name(method);
+    self.commands.add(&name, handler);
+    self
+  }
+
+  /// Registers an asynchronous service method.
+  pub fn async_method<Request, Response, F, Fut>(&mut self, method: &str, handler: F) -> &mut Self
+  where
+    Request: DeserializeOwned + Send + 'static,
+    Response: Serialize + Send + 'static,
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Response>> + Send + 'static,
+  {
+    let name = self.command_name(method);
+    self.commands.add_async(&name, handler);
+    self
+  }
+
+  /// Registers a synchronous service method with its originating window context.
+  pub fn method_with_context<Request, Response, F>(&mut self, method: &str, handler: F) -> &mut Self
+  where
+    Request: DeserializeOwned + 'static,
+    Response: Serialize + 'static,
+    F: Fn(WebviewCommandContext, Request) -> Result<Response> + Send + Sync + 'static,
+  {
+    let name = self.command_name(method);
+    self.commands.add_with_context(&name, handler);
+    self
+  }
+
+  /// Registers an asynchronous service method with its originating window context.
+  pub fn async_method_with_context<Request, Response, F, Fut>(&mut self, method: &str, handler: F) -> &mut Self
+  where
+    Request: DeserializeOwned + Send + 'static,
+    Response: Serialize + Send + 'static,
+    F: Fn(WebviewCommandContext, Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Response>> + Send + 'static,
+  {
+    let name = self.command_name(method);
+    self.commands.add_async_with_context(&name, handler);
+    self
   }
 }
 
@@ -1052,6 +1124,129 @@ vm.runInNewContext(source, { window, setTimeout, clearTimeout });
       String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("JS_NATIVE_FAILURE_CONTRACT_OK"));
+  }
+
+  #[test]
+  fn webview_bridge_javascript_event_contract() {
+    use std::{
+      io::Write,
+      process::{Command, Stdio},
+    };
+    let harness = r#"
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = require('node:fs').readFileSync(0, 'utf8');
+function makeWindow() {
+  return { __rsAPI__() {}, addEventListener() {} };
+}
+// 首次安装
+const window = makeWindow();
+vm.runInNewContext(source, { window, setTimeout, clearTimeout });
+assert.equal(typeof window.lintel.invoke, 'function');
+assert.equal(typeof window.lintel.on, 'function');
+assert.equal(typeof window.__lintelDispatch, 'function');
+// 事件派发 + payload 透传
+const got = [];
+const off = window.lintel.on('update', p => got.push(p));
+window.__lintelDispatch('update', { phase: 'idle', n: 1 });
+window.__lintelDispatch('update', { phase: 'active' });
+assert.deepEqual(got, [{ phase: 'idle', n: 1 }, { phase: 'active' }]);
+// 取消订阅后不再收到
+off();
+window.__lintelDispatch('update', { phase: 'gone' });
+assert.equal(got.length, 2);
+// 未知事件安全无操作
+assert.doesNotThrow(() => window.__lintelDispatch('nope', null));
+// 单个监听者抛错不影响同事件其它监听者
+let reached = false;
+window.lintel.on('boom', () => { throw new Error('listener failure'); });
+window.lintel.on('boom', () => { reached = true; });
+assert.doesNotThrow(() => window.__lintelDispatch('boom', null));
+assert.equal(reached, true);
+// 非法参数返回空函数而不抛
+assert.equal(typeof window.lintel.on(null, null), 'function');
+// 幂等：同一份脚本在同一上下文再执行一次不报错、不替换/重复安装
+assert.doesNotThrow(() => vm.runInNewContext(source, { window, setTimeout, clearTimeout }));
+console.log('JS_EVENT_CONTRACT_OK');
+"#;
+    let mut child = Command::new("node")
+      .args(["-e", harness])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("Node.js is required for the WebView event contract test");
+    child
+      .stdin
+      .take()
+      .unwrap()
+      .write_all(include_str!("webview_bridge.js").as_bytes())
+      .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+      output.status.success(),
+      "JavaScript event contract failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("JS_EVENT_CONTRACT_OK"));
+  }
+
+  #[test]
+  fn webview_bridge_javascript_service_contract() {
+    use std::{
+      io::Write,
+      process::{Command, Stdio},
+    };
+    let harness = r#"
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const source = require('node:fs').readFileSync(0, 'utf8');
+const calls = [];
+const window = {
+  __rsAPI__(command, payload, success) {
+    const envelope = JSON.parse(payload);
+    calls.push({ command, envelope });
+    success(JSON.stringify('ok'));
+  },
+  addEventListener() {},
+};
+vm.runInNewContext(source, { window, setTimeout, clearTimeout, console });
+(async () => {
+  const device = window.lintel.service('device');
+  assert.equal(typeof device.info, 'function');
+  const result = await device.info();
+  assert.equal(result, 'ok');
+  assert.equal(calls[0].command, 'device.info');
+  assert.equal(calls[0].envelope.__lintel, 'request-v1');
+  assert.equal(calls[0].envelope.input, null);
+  await device.set({ brightness: 0.5 });
+  assert.equal(calls[1].command, 'device.set');
+  assert.deepEqual(calls[1].envelope.input, { brightness: 0.5 });
+  // Every method name is lazily mapped to the namespace.
+  assert.equal(typeof window.lintel.service('widget').render, 'function');
+  console.log('JS_SERVICE_CONTRACT_OK');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"#;
+    let mut child = Command::new("node")
+      .args(["-e", harness])
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("Node.js is required for the WebView service contract test");
+    child
+      .stdin
+      .take()
+      .unwrap()
+      .write_all(include_str!("webview_bridge.js").as_bytes())
+      .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+      output.status.success(),
+      "JavaScript service contract failed: {}",
+      String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("JS_SERVICE_CONTRACT_OK"));
   }
 
   fn command_context(

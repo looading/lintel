@@ -470,6 +470,21 @@ impl ImplRenderProcessHandler for IcyRenderProcessHandlerBuilder {
         );
       }
 
+      // Document-start scripts run now: the main-frame V8 context exists but no
+      // page script has executed, so globals installed here are visible to the
+      // page. Inject only into the main frame so the native bridge is not exposed
+      // to iframes (including cross-origin embedded frames).
+      if frame.is_main() == 1 && !extra_info.document_start_script.is_empty() {
+        if let Err(error) = eval_js(
+          context,
+          &extra_info.document_start_script,
+          "lintel://document-start.js",
+          1,
+        ) {
+          error!("document-start script failed: {error:#}");
+        }
+      }
+
       context.exit();
     }
   }
@@ -667,6 +682,7 @@ mod tests {
       partition_key.to_string(),
       preload_type,
       "device-id".to_string(),
+      String::new(),
     )
   }
 

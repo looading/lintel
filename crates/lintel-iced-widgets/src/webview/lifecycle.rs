@@ -100,6 +100,71 @@ fn without_fragment(mut url: Url) -> Url {
   url
 }
 
+/// Compare the security-relevant origin (scheme + host + normalized port) of two URLs.
+pub fn same_origin(a: &Url, b: &Url) -> bool {
+  a.scheme() == b.scheme() && a.host_str() == b.host_str() && a.port_or_known_default() == b.port_or_known_default()
+}
+
+/// Policy for a managed *remote* web application (for example a loopback agent host serving a
+/// React SPA). The registered origin may navigate the main frame and use the native bridge;
+/// unlike [`LocalPagePolicy`], subresources are not filtered because a real web app references
+/// its own scripts/styles and possibly CDN assets. The bridge remains restricted to the main
+/// frame and the bounded payload size.
+///
+/// This never weakens [`LocalPagePolicy`]: the embedded-file path keeps its exact-match rules.
+#[derive(Debug)]
+pub struct RemoteOriginPolicy {
+  /// Primary trusted origin; any path/query/fragment on it is allowed.
+  origin: Url,
+  /// Additional exact origins allowed to navigate/invoke (e.g. a second loopback port).
+  extra_origins: Vec<Url>,
+}
+
+impl RemoteOriginPolicy {
+  /// Register the primary remote page URL. Must be an `http`/`https` URL with a host.
+  pub fn new(page: Url) -> Result<Self, String> {
+    if !matches!(page.scheme(), "http" | "https") || page.host_str().is_none() {
+      return Err("RemoteOriginPolicy requires an http(s) URL with a host".to_string());
+    }
+    Ok(Self {
+      origin: page,
+      extra_origins: Vec::new(),
+    })
+  }
+
+  /// Allow an additional exact origin (scheme + host + port).
+  pub fn allow_origin(mut self, origin: Url) -> Result<Self, String> {
+    if !matches!(origin.scheme(), "http" | "https") || origin.host_str().is_none() {
+      return Err("allowed origin must be http(s) with a host".to_string());
+    }
+    self.extra_origins.push(origin);
+    Ok(self)
+  }
+
+  fn origin_allowed(&self, raw: &str) -> bool {
+    Url::parse(raw).is_ok_and(|url| {
+      same_origin(&url, &self.origin) || self.extra_origins.iter().any(|extra| same_origin(&url, extra))
+    })
+  }
+}
+
+impl ClientLifecyeleImpl for RemoteOriginPolicy {
+  fn allows_navigation(&self, url: &str, _is_main_frame: bool) -> bool {
+    // Same-origin navigations (including SPA routes / same-origin iframes) are allowed;
+    // cross-origin top-level navigation leaves the managed app and is rejected.
+    self.origin_allowed(url)
+  }
+
+  fn allows_js_invocation(&self, url: &str, is_main_frame: bool, from_renderer: bool, payload_size: usize) -> bool {
+    from_renderer && is_main_frame && payload_size <= MAX_LOCAL_BRIDGE_PAYLOAD && self.origin_allowed(url)
+  }
+
+  // A remote web app loads its own subresources; do not install the resource filter.
+  fn restricts_resources(&self) -> bool {
+    false
+  }
+}
+
 impl ClientLifecyeleImpl for LocalPagePolicy {
   fn allows_navigation(&self, url: &str, is_main_frame: bool) -> bool {
     is_main_frame && is_local_file(&self.page) && Url::parse(url).is_ok_and(|url| without_fragment(url) == self.page)
@@ -124,7 +189,7 @@ impl ClientLifecyeleImpl for LocalPagePolicy {
 
 #[cfg(test)]
 mod tests {
-  use super::{ClientLifecyeleImpl, LocalPagePolicy, MAX_LOCAL_BRIDGE_PAYLOAD};
+  use super::{ClientLifecyeleImpl, LocalPagePolicy, RemoteOriginPolicy, MAX_LOCAL_BRIDGE_PAYLOAD};
   use url::Url;
 
   const LOCAL: &str = "file:///app/ui/index.html";
@@ -182,5 +247,54 @@ mod tests {
     assert!(!policy.allows_resource("file:///app/ui/lintel.js?foreign=1"));
     assert!(!policy.allows_navigation(asset, true));
     assert!(!policy.allows_js_invocation(asset, true, true, 1));
+  }
+
+  #[test]
+  fn remote_origin_allows_same_origin_spa_routes_but_not_cross_origin() {
+    let policy = RemoteOriginPolicy::new(Url::parse("http://127.0.0.1:3080/").unwrap()).unwrap();
+    for url in [
+      "http://127.0.0.1:3080/",
+      "http://127.0.0.1:3080/chat/abc",
+      "http://127.0.0.1:3080/session/x?tab=2#frag",
+      "http://127.0.0.1:3080/api/remote.mux",
+    ] {
+      assert!(policy.allows_navigation(url, true), "should allow {url}");
+    }
+    for url in [
+      "http://127.0.0.1:3081/",
+      "http://localhost:3080/",
+      "http://evil.example/",
+      "https://127.0.0.1:3080/",
+      "file:///app/index.html",
+    ] {
+      assert!(!policy.allows_navigation(url, true), "should deny {url}");
+    }
+  }
+
+  #[test]
+  fn remote_origin_bridge_requires_main_frame_renderer_and_bounded_payload() {
+    let policy = RemoteOriginPolicy::new(Url::parse("http://127.0.0.1:3080/").unwrap()).unwrap();
+    let url = "http://127.0.0.1:3080/";
+    assert!(policy.allows_js_invocation(url, true, true, 1024));
+    assert!(!policy.allows_js_invocation(url, false, true, 1024));
+    assert!(!policy.allows_js_invocation(url, true, false, 1024));
+    assert!(!policy.allows_js_invocation(url, true, true, MAX_LOCAL_BRIDGE_PAYLOAD + 1));
+    assert!(!policy.allows_js_invocation("http://evil.example/", true, true, 1));
+  }
+
+  #[test]
+  fn remote_origin_allowlist_adds_exact_origin_and_rejects_bad_input() {
+    let policy = RemoteOriginPolicy::new(Url::parse("http://127.0.0.1:3080/").unwrap())
+      .unwrap()
+      .allow_origin(Url::parse("http://127.0.0.1:3081").unwrap())
+      .unwrap();
+    assert!(policy.allows_navigation("http://127.0.0.1:3081/x", true));
+    assert!(!policy.allows_navigation("http://127.0.0.1:3082/x", true));
+    assert!(RemoteOriginPolicy::new(Url::parse("file:///x").unwrap()).is_err());
+    assert!(
+      RemoteOriginPolicy::new(Url::parse("http://127.0.0.1:3080").unwrap())
+        .and_then(|p| p.allow_origin(Url::parse("file:///x").unwrap()))
+        .is_err()
+    );
   }
 }

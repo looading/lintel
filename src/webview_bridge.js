@@ -1,4 +1,12 @@
 (() => {
+  // 文档起始注入与本地 <script src="lintel.js"> 可能各执行一次；幂等保证只安装一套。
+  if (window.__lintelBridgeInstalled) return;
+  Object.defineProperty(window, '__lintelBridgeInstalled', {
+    value: true,
+    configurable: true,
+    writable: false,
+  });
+
   const nativeInvoke = window.__rsAPI__;
   let sequence = 0;
   const pending = new Map();
@@ -71,8 +79,69 @@
     });
   };
 
-  window.addEventListener('pagehide', () => {
-    for (const cancel of Array.from(pending.values())) cancel();
+  // ---- Rust -> JS 事件推送 -------------------------------------------------
+  // Rust 通过 execute_javascript 调用 window.__lintelDispatch(event, payload)。
+  // 页面侧用 lintel.on(event, cb) 订阅；回调只接收 payload。需要 Electron 风格
+  // (event, payload) 或自定义事件入口的应用，可在自己的 document-start 脚本里适配。
+  const eventListeners = new Map();
+
+  const on = (event, callback) => {
+    if (typeof event !== 'string' || typeof callback !== 'function') {
+      return () => {};
+    }
+    let set = eventListeners.get(event);
+    if (!set) {
+      set = new Set();
+      eventListeners.set(event, set);
+    }
+    set.add(callback);
+    return () => {
+      set.delete(callback);
+      if (set.size === 0) eventListeners.delete(event);
+    };
+  };
+
+  // 分发入口。单个监听者抛错不影响其它监听者（与 Electron 行为对齐）。
+  window.__lintelDispatch = (event, payload) => {
+    const set = eventListeners.get(event);
+    if (!set) return;
+    for (const callback of Array.from(set)) {
+      try {
+        callback(payload);
+      } catch (error) {
+        try {
+          if (window.console && typeof window.console.error === 'function') {
+            window.console.error('[lintel] event listener error for', event, error);
+          }
+        } catch {}
+      }
+    }
+  };
+
+  // Generic service proxy: `lintel.service('device').info(input)` calls the
+  // registered `device.info` command. The Rust side registers methods with the
+  // same `<namespace>.<method>` names, so services ride the normal transport
+  // (permissions, timeout, cancellation). A method takes one JSON input.
+  const service = namespace =>
+    new Proxy(
+      {},
+      {
+        get(_target, method) {
+          if (typeof method !== 'string' || method === 'then') return undefined;
+          return (input, options) =>
+            invoke(`${namespace}.${method}`, input === undefined ? null : input, options);
+        },
+      },
+    );
+
+  if (typeof window.addEventListener === 'function') {
+    window.addEventListener('pagehide', () => {
+      for (const cancel of Array.from(pending.values())) cancel();
+    });
+  }
+  Object.defineProperty(window, 'lintel', {
+    value: Object.freeze({ invoke, on, service }),
+    configurable: true,
+    writable: true,
   });
-  Object.defineProperty(window, 'lintel', { value: Object.freeze({ invoke }) });
 })();

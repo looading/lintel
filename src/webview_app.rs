@@ -22,8 +22,11 @@ use crate::{
     self, AnyMessage, Element, IcedAppEvent, IcedApplication, ProgramId, ProgramIdOfMessage, Subscription, Task, window,
   },
   runtime::{AppBuilder, PluginCreator},
-  webview::{CefAction, CefBrowser, CefMessage, LocalPagePolicy, RequestEvent, WebviewConfig, WebviewRenderMode},
-  webview_bridge::{BridgePagePolicy, BridgeSession, Commands, WebviewCommandContext},
+  webview::{
+    CefAction, CefBrowser, CefMessage, ClientLifecyeleImpl, DocumentStartScript, LocalPagePolicy, RemoteOriginPolicy,
+    RequestEvent, WebviewConfig, WebviewRenderMode,
+  },
+  webview_bridge::{BridgePagePolicy, BridgeSession, Commands, ServiceBuilder, WebviewCommandContext},
 };
 
 /// Builds an application serving trusted, embedded HTML in one or more native windows.
@@ -32,6 +35,7 @@ pub fn webview_app() -> WebviewApplication {
     id: None,
     title: "Lintel WebView",
     page: None,
+    remote: None,
     commands: Commands::default(),
     windows: Vec::new(),
     plugins: Vec::new(),
@@ -73,11 +77,62 @@ struct Page {
   html: &'static str,
 }
 
+/// A managed remote web application loaded over http(s), typically a loopback host.
+#[derive(Clone, Debug)]
+pub struct RemoteWebPage {
+  url: String,
+  allowed_origins: Vec<String>,
+  partition: Option<String>,
+  persist_session_cookies: bool,
+  document_start_scripts: Vec<DocumentStartScript>,
+}
+
+impl RemoteWebPage {
+  /// Stable CEF request-context partition key (mirrors `WebviewConfig.partition_key`).
+  pub fn partition(mut self, key: impl Into<String>) -> Self {
+    self.partition = Some(key.into());
+    self
+  }
+
+  /// Persist cookies/localStorage across launches (default true for remote apps).
+  pub fn persist_session_cookies(mut self, persist: bool) -> Self {
+    self.persist_session_cookies = persist;
+    self
+  }
+
+  /// Additional exact origins allowed to navigate/invoke the bridge.
+  pub fn allow_origin(mut self, origin: impl Into<String>) -> Self {
+    self.allowed_origins.push(origin.into());
+    self
+  }
+
+  /// Adds one document-start script, evaluated in the main world before page
+  /// scripts. Accepts inline source (`&str`/`String`) or a file path
+  /// (`PathBuf`/`&Path`); file contents are read and merged at launch.
+  ///
+  /// Scripts run in registration order; the framework bridge is always injected
+  /// first.
+  pub fn document_start_script(mut self, script: impl Into<DocumentStartScript>) -> Self {
+    self.document_start_scripts.push(script.into());
+    self
+  }
+
+  /// Adds multiple document-start scripts in order.
+  pub fn document_start_scripts(
+    mut self,
+    scripts: impl IntoIterator<Item = impl Into<DocumentStartScript>>,
+  ) -> Self {
+    self.document_start_scripts.extend(scripts.into_iter().map(Into::into));
+    self
+  }
+}
+
 /// Configuration for local WebView windows sharing one CEF runtime.
 pub struct WebviewApplication {
   id: Option<String>,
   title: &'static str,
   page: Option<&'static str>,
+  remote: Option<RemoteWebPage>,
   commands: Commands,
   windows: Vec<Page>,
   plugins: Vec<PluginCreator>,
@@ -114,6 +169,31 @@ impl WebviewApplication {
   /// Opens the default window labeled main with this embedded HTML document.
   pub fn local_page(mut self, html: &'static str) -> Self {
     self.page = Some(html);
+    self
+  }
+
+  /// Loads a managed remote web application (http(s)) in the default `main` window.
+  ///
+  /// The URL origin is the sole trusted origin by default; use the returned
+  /// [`RemoteWebPage`] builder (via [`WebviewApplication::remote`]) to add origins, a
+  /// persistent partition, or a document-start script. The bridge is only reachable from
+  /// the allowed origin's main frame.
+  pub fn remote_url(mut self, url: impl Into<String>) -> Self {
+    self.remote = Some(RemoteWebPage {
+      url: url.into(),
+      allowed_origins: Vec::new(),
+      partition: None,
+      persist_session_cookies: true,
+      document_start_scripts: Vec::new(),
+    });
+    self
+  }
+
+  /// Replaces the remote-page configuration after [`WebviewApplication::remote_url`].
+  pub fn remote(mut self, configure: impl FnOnce(RemoteWebPage) -> RemoteWebPage) -> Self {
+    if let Some(remote) = self.remote.take() {
+      self.remote = Some(configure(remote));
+    }
     self
   }
 
@@ -296,10 +376,34 @@ impl WebviewApplication {
     self
   }
 
-  /// 配置受管命令执行期限，在 CEF 启动前校验。
-  /// JS timeoutMs 只控制本地等待，不能延长该宿主期限。
+  /// Configures the managed command execution deadline, validated before CEF starts.
+  /// JS timeoutMs only controls the local wait and cannot extend this host deadline.
   pub fn command_timeout(mut self, timeout: std::time::Duration) -> Self {
     self.commands.set_timeout(timeout);
+    self
+  }
+
+  /// Registers a namespaced service: a group of methods reachable from JS as
+  /// `lintel.service("<namespace>").<method>(input)`.
+  ///
+  /// Each method is registered as the command `<namespace>.<method>` and goes
+  /// through the same transport, capability, timeout and cancellation pipeline
+  /// as [`WebviewApplication::command`].
+  ///
+  /// ```ignore
+  /// lintel::webview_app()
+  ///     .service("device", |svc| {
+  ///         svc.method("info", |_: ()| Ok("mac".to_string()))
+  ///             .async_method("battery", |_: ()| async { Ok(0.8) });
+  ///     })
+  ///     .run(version)?;
+  /// ```
+  pub fn service<F>(mut self, namespace: &str, register: F) -> Self
+  where
+    F: FnOnce(&mut ServiceBuilder<'_>),
+  {
+    let mut builder = ServiceBuilder::new(&mut self.commands, namespace);
+    register(&mut builder);
     self
   }
 
@@ -335,10 +439,25 @@ impl WebviewApplication {
         },
       );
     }
-    validate_pages(&self.windows)?;
+    ensure!(
+      self.page.is_none() || self.remote.is_none(),
+      "local_page and remote_url are mutually exclusive"
+    );
+    let remote = self.remote.take();
+    // 纯远程应用（仅 .remote_url(..)）没有本地 Page，但仍有一个 label="main" 的受管窗口。
+    ensure!(
+      !self.windows.is_empty() || remote.is_some(),
+      "set a nonempty HTML document with .local_page(...) or .window(...) or a .remote_url(...)"
+    );
+    // validate_pages 自身要求非空；remote-only 时跳过，由上面的 ensure 保证至少有一个来源。
+    if !self.windows.is_empty() {
+      validate_pages(&self.windows)?;
+    }
     for label in &self.permission_labels {
+      let known_local = self.windows.iter().any(|page| &page.label == label);
+      let known_remote = remote.is_some() && label == "main";
       ensure!(
-        self.windows.iter().any(|page| &page.label == label),
+        known_local || known_remote,
         "permissions refer to unknown WebView window {label:?}"
       );
     }
@@ -403,6 +522,29 @@ impl WebviewApplication {
             url,
             policy,
             resources: Arc::downgrade(&resources),
+            partition_key: None,
+            persist_session_cookies: false,
+            document_start_scripts: Vec::new(),
+          },
+        );
+      }
+      if let Some(remote) = remote {
+        let url = Url::parse(&remote.url).with_context(|| format!("invalid remote_url {:?}", remote.url))?;
+        let mut policy = RemoteOriginPolicy::new(url.clone()).map_err(anyhow::Error::msg)?;
+        for origin in &remote.allowed_origins {
+          let parsed = Url::parse(origin).with_context(|| format!("invalid allowed origin {origin:?}"))?;
+          policy = policy.allow_origin(parsed).map_err(anyhow::Error::msg)?;
+        }
+        blueprints.insert(
+          "main".to_string(),
+          Blueprint {
+            title: self.title,
+            url,
+            policy: Arc::new(policy),
+            resources: Arc::downgrade(&resources),
+            partition_key: remote.partition.clone(),
+            persist_session_cookies: remote.persist_session_cookies,
+            document_start_scripts: remote.document_start_scripts.clone(),
           },
         );
       }
@@ -557,8 +699,11 @@ struct WebviewResources {
 struct Blueprint {
   title: &'static str,
   url: Url,
-  policy: Arc<LocalPagePolicy>,
+  policy: Arc<dyn ClientLifecyeleImpl>,
   resources: Weak<WebviewResources>,
+  partition_key: Option<String>,
+  persist_session_cookies: bool,
+  document_start_scripts: Vec<DocumentStartScript>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -790,6 +935,9 @@ impl WebviewWindows {
           group: self.group.clone(),
           on_event: resources.on_event.clone(),
           finished: false,
+          partition_key: blueprint.partition_key.clone(),
+          persist_session_cookies: blueprint.persist_session_cookies,
+          document_start_scripts: blueprint.document_start_scripts.clone(),
         }))
         .map_err(Into::into)
     })
@@ -810,6 +958,38 @@ impl WebviewWindows {
     );
     crate::dispatch_program_message(&self.context, program_message(instance.program_id, Message::Reload))?;
     Ok(())
+  }
+
+  /// 在指定窗口主帧执行任意 JavaScript。
+  ///
+  /// 这是 Rust→页面推送的底层通道：事件负载可由调用方序列化为安全的 JS 调用
+  /// （配合页面侧 `lintel.on` / `__lintelDispatch`，或应用自定义的全局事件入口）。
+  /// 窗口必须已就绪（`browser_ready`），否则返回错误；脚本在浏览器进程 UI 线程执行。
+  pub fn eval(&self, label: &str, script: impl Into<String>) -> Result<()> {
+    let instance = self.group.snapshot(label)?;
+    ensure!(
+      instance.browser_ready && !instance.close_requested,
+      "WebView browser is not ready to evaluate script"
+    );
+    crate::dispatch_program_message(
+      &self.context,
+      program_message(instance.program_id, Message::EvalJs(script.into())),
+    )?;
+    Ok(())
+  }
+
+  /// 向页面推送一个命名事件，派发给 `window.lintel.on(event, cb)` 订阅者。
+  ///
+  /// `payload` 以 JSON 字面量内联进脚本（`serde_json` 序列化，天然转义），
+  /// 页面侧回调直接收到反序列化后的 JS 值。需要自定义事件入口或更复杂的推送时，
+  /// 请用 [`WebviewWindows::eval`] 执行任意脚本。
+  pub fn emit(&self, label: &str, event: &str, payload: impl Serialize) -> Result<()> {
+    let event_json = serde_json::to_string(event).context("cannot encode event name as JSON")?;
+    let payload_json = serde_json::to_string(&payload).context("cannot encode event payload as JSON")?;
+    let script = format!(
+      "(()=>{{try{{if(typeof window!=='undefined'&&typeof window.__lintelDispatch==='function'){{window.__lintelDispatch({event_json},{payload_json});}}}}catch(error){{}}}})();"
+    );
+    self.eval(label, script)
   }
 
   /// Debug-only fault injection using Chromium's Page.crash command. It terminates
@@ -877,6 +1057,8 @@ enum Message {
   Cef(CefMessage),
   Close,
   Reload,
+  /// 在主帧执行任意 JS（Rust→页面事件推送的底层通道）。
+  EvalJs(String),
   CloseRequested(window::Id),
   NativeClosed(window::Id),
   Capture(ScreenshotReply),
@@ -909,6 +1091,20 @@ enum BrowserState {
   Closed,
 }
 
+/// Builds the ordered document-start script list for a window: the framework
+/// bridge (`window.lintel`) first, then the caller's scripts in registration
+/// order. The widgets layer resolves file entries and concatenates all entries
+/// into a single source for the renderer.
+///
+/// The bridge is idempotent, so local pages that also load `lintel.js` via a
+/// `<script>` tag do not double-install it.
+fn document_start_scripts_with_bridge(user: &[DocumentStartScript]) -> Vec<DocumentStartScript> {
+  let mut scripts = Vec::with_capacity(user.len() + 1);
+  scripts.push(DocumentStartScript::Source(include_str!("webview_bridge.js").to_owned()));
+  scripts.extend(user.iter().cloned());
+  scripts
+}
+
 struct WebviewWindow {
   context: AppContext,
   program_id: ProgramId,
@@ -925,6 +1121,9 @@ struct WebviewWindow {
   group: Arc<WindowGroup>,
   on_event: Option<EventCallback>,
   finished: bool,
+  partition_key: Option<String>,
+  persist_session_cookies: bool,
+  document_start_scripts: Vec<DocumentStartScript>,
 }
 
 impl WebviewWindow {
@@ -1151,8 +1350,11 @@ impl IcedApplication for WebviewWindow {
           window_id: *id,
           config: WebviewConfig {
             url: self.url.clone(),
-            persist_session_cookies: false,
+            persist_session_cookies: self.persist_session_cookies,
+            partition_key: self.partition_key.clone(),
             lifecycle: Some(self.policy.clone()),
+            // Framework bridge first, then the caller's scripts; merged by widgets.
+            document_start_scripts: document_start_scripts_with_bridge(&self.document_start_scripts),
             ..Default::default()
           },
         })
@@ -1163,6 +1365,11 @@ impl IcedApplication for WebviewWindow {
       Message::Reload if self.state == BrowserState::Open => {
         self.session.invalidate();
         self.browser.reload();
+        Task::none()
+      }
+      Message::EvalJs(script) if self.state == BrowserState::Open => {
+        // 事件脚本体量小（JSON），克隆可接受；execute_javascript 在主帧缺失时静默丢弃。
+        self.browser.execute_javascript(script.clone());
         Task::none()
       }
       #[cfg(debug_assertions)]
@@ -1321,6 +1528,9 @@ mod tests {
       url: url.clone(),
       policy: Arc::new(LocalPagePolicy::new(url)),
       resources: Weak::new(),
+      partition_key: None,
+      persist_session_cookies: false,
+      document_start_scripts: Vec::new(),
     };
     WindowGroup::new(
       BTreeMap::from([("a".into(), blueprint.clone()), ("b".into(), blueprint)]),
