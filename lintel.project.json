@@ -257,7 +257,7 @@
     },
     {
       "path": "crates/lintel-iced-widgets/",
-      "summary": "Embedded CEF WebView widget and OSR integration."
+      "summary": "Embedded CEF WebView/OSR widgets plus an Ant Design 5–styled native iced component suite (antd module: tokens, forms, overlays, navigation and native dialog windows)."
     },
     {
       "path": "crates/lintel-desktop/",
