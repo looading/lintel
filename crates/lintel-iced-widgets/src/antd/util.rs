@@ -1,6 +1,7 @@
 //! Small shared helpers for Ant-style components.
 
-use lintel_lib_iced::{Border, Color, Padding};
+use lintel_lib_iced::widget::container;
+use lintel_lib_iced::{Border, Color, Element, Length, Padding, alignment};
 
 use crate::antd::tokens::AntTheme;
 
@@ -114,4 +115,19 @@ pub fn is_dark(color: Color) -> bool {
   // contrast and is forgiving).
   let luminance = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
   luminance < 0.45
+}
+
+/// Wraps `content` in a box that fills its parent and centers it on both axes.
+///
+/// Use as the content of a fixed-size iced [`button`](lintel_lib_iced::widget::button)
+/// with zero padding: the native button places content at the padding origin
+/// and does not center it, so without this an icon/text would sit at the
+/// top-left of a fixed-height button.
+pub fn fill_center<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+  container(content)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(alignment::Horizontal::Center)
+    .align_y(alignment::Vertical::Center)
+    .into()
 }

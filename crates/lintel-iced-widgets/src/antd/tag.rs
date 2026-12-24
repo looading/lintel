@@ -192,7 +192,7 @@ impl<'a, Message: Clone + 'static> From<Tag<'a, Message>> for Element<'a, Messag
     );
 
     if tag.closeable {
-      let close = iced_button(icon_inherit(Icon::Close, 10.0))
+      let close = iced_button(crate::antd::util::fill_center(icon_inherit(Icon::Close, 10.0)))
         .padding(Padding::ZERO)
         .width(14.0)
         .height(14.0)
@@ -301,6 +301,9 @@ impl<'a, Message: Clone + 'static> From<CheckableTag<'a, Message>> for Element<'
         .into(),
     );
     let content = row(chip_children).spacing(4.0).align_y(Alignment::Center);
+    let content = container(content)
+      .height(lintel_lib_iced::Length::Fill)
+      .align_y(lintel_lib_iced::alignment::Vertical::Center);
 
     let mut btn = iced_button(content)
       .padding(Padding {

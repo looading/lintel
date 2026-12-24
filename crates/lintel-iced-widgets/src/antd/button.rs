@@ -4,7 +4,7 @@
 //! The component is a thin, fully themed builder over iced's native
 //! [`button`], so keyboard focus, activation and accessibility keep working.
 
-use lintel_lib_iced::widget::{button as iced_button, row, text};
+use lintel_lib_iced::widget::{button as iced_button, container, row, text};
 use lintel_lib_iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Shadow};
 use lintel_lib_iced::{normal_font, widget::button::Status};
 
@@ -323,7 +323,7 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
     }
   }
 
-  fn build_content(self) -> Element<'a, Message> {
+  fn build_content(self, fill_width: bool) -> Element<'a, Message> {
     let t = self.theme;
     let font_size = self.size.font_size(&t);
     let icon_size = self.size.icon_size(&t);
@@ -368,11 +368,19 @@ impl<'a, Message: Clone + 'a> Button<'a, Message> {
       children.push(icon_inherit(kind, icon_size).into());
     }
 
-    let mut r = row(children).spacing(gap).align_y(Alignment::Center);
-    if self.block {
-      r = r.width(Fill);
+    let r = row(children).spacing(gap).align_y(Alignment::Center);
+
+    // The native button places content at the padding origin and does not
+    // center it itself; fill the fixed-height box and center along both axes.
+    let mut c = container(r)
+      .height(Length::Fill)
+      .align_y(lintel_lib_iced::alignment::Vertical::Center);
+    if fill_width {
+      c = c
+        .width(Length::Fill)
+        .align_x(lintel_lib_iced::alignment::Horizontal::Center);
     }
-    r.into()
+    c.into()
   }
 }
 
@@ -395,8 +403,12 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
     let on_press = if enabled { b.on_press.clone() } else { None };
     let width = b.width;
     let block = b.block;
+    let is_circle = b.shape == ButtonShape::Circle;
+    // Center horizontally whenever the button has a defined/fill width wider
+    // than its content; shrink-wrapped buttons already hug their content.
+    let fill_width = block || is_circle || matches!(width, Some(Length::Fill) | Some(Length::Fixed(_)));
 
-    let content = b.build_content();
+    let content = b.build_content(fill_width);
 
     let mut btn = iced_button(content)
       .padding(Padding {
@@ -424,7 +436,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
     if let Some(msg) = on_press {
       btn = btn.on_press(msg);
     }
-    if block {
+    if is_circle {
+      btn = btn.width(height);
+    } else if block {
       btn = btn.width(Fill);
     }
     if let Some(w) = width {

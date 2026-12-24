@@ -163,7 +163,7 @@ impl<'a, Message: Clone + 'static> From<Alert<'a, Message>> for Element<'a, Mess
     }
 
     if alert.closable {
-      let close = iced_button(icon_inherit(Icon::Close, 12.0))
+      let close = iced_button(crate::antd::util::fill_center(icon_inherit(Icon::Close, 12.0)))
         .padding(Padding::ZERO)
         .width(20.0)
         .height(20.0)

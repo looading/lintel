@@ -132,7 +132,7 @@ impl<'a, Message: Clone + 'static> From<InputNumber<'a, Message>> for Element<'a
       let down_msg = (n.on_change)(down_value);
 
       let make_btn = |icon: Icon, msg: Message| {
-        iced_button(icon_inherit(icon, 12.0))
+        iced_button(crate::antd::util::fill_center(icon_inherit(icon, 12.0)))
           .padding(Padding::ZERO)
           .width(20.0)
           .height(13.0)

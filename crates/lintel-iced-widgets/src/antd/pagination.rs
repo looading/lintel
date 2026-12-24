@@ -46,8 +46,11 @@ impl<'a, Message: Clone + 'static> Pagination<'a, Message> {
     if let Some(kind) = icon {
       content.push(icon_inherit(kind, 14.0).into());
     }
-    content.push(text(label).font(normal_font()).size(t.font_size).into());
+    if !label.is_empty() {
+      content.push(text(label).font(normal_font()).size(t.font_size).into());
+    }
     let content = row(content).spacing(4.0).align_y(Alignment::Center);
+    let content = crate::antd::util::fill_center(content);
 
     let mut btn = iced_button(content)
       .width(32.0)

@@ -176,7 +176,7 @@ impl<'a, Message: Clone + 'static> Modal<'a, Message> {
     header_children.push(container(title_el).width(Length::Fill).into());
 
     if self.closable {
-      let close = iced_button(icon_inherit(Icon::Close, 16.0))
+      let close = iced_button(crate::antd::util::fill_center(icon_inherit(Icon::Close, 16.0)))
         .padding(Padding::ZERO)
         .width(28.0)
         .height(28.0)

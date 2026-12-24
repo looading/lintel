@@ -262,7 +262,7 @@ impl<'a, Message: Clone + 'static> From<Input<'a, Message>> for Element<'a, Mess
     if has_suffix {
       let mut cluster: Vec<Element<'a, Message>> = Vec::new();
       if show_clear {
-        let clear = iced_button(icon_inherit(Icon::CloseCircle, 14.0))
+        let clear = iced_button(crate::antd::util::fill_center(icon_inherit(Icon::CloseCircle, 14.0)))
           .padding(Padding::ZERO)
           .width(18.0)
           .height(18.0)
@@ -281,7 +281,7 @@ impl<'a, Message: Clone + 'static> From<Input<'a, Message>> for Element<'a, Mess
       }
       if show_eye {
         let eye_icon = if input.revealed { Icon::EyeInvisible } else { Icon::Eye };
-        let eye = iced_button(icon_inherit(eye_icon, 16.0))
+        let eye = iced_button(crate::antd::util::fill_center(icon_inherit(eye_icon, 16.0)))
           .padding(Padding::ZERO)
           .width(20.0)
           .height(20.0)

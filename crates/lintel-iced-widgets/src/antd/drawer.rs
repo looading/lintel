@@ -132,7 +132,7 @@ impl<'a, Message: Clone + 'static> Drawer<'a, Message> {
     );
     header_children.push(container("").width(Length::Fill).into());
     if self.closable {
-      let close = iced_button(icon_inherit(Icon::Close, 16.0))
+      let close = iced_button(crate::antd::util::fill_center(icon_inherit(Icon::Close, 16.0)))
         .padding(Padding::ZERO)
         .width(32.0)
         .height(32.0)
@@ -199,9 +199,23 @@ impl<'a, Message: Clone + 'static> Drawer<'a, Message> {
       );
     }
 
+    // Left/right drawers use `width` as panel width and fill height;
+    // top/bottom drawers use `width` as panel height and fill width.
+    let horizontal = matches!(self.placement, DrawerPlacement::Left | DrawerPlacement::Right);
+    let panel_width = if horizontal {
+      Length::Fixed(self.width)
+    } else {
+      Length::Fill
+    };
+    let panel_height = if horizontal {
+      Length::Fill
+    } else {
+      Length::Fixed(self.width)
+    };
+
     let panel = container(col)
-      .width(self.width)
-      .height(Length::Fill)
+      .width(panel_width)
+      .height(panel_height)
       .style(move |_| container::Style {
         background: Some(Background::Color(t.bg_elevated)),
         border: Border::default(),

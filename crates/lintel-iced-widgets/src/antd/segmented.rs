@@ -2,7 +2,7 @@
 
 use lintel_lib_iced::normal_font;
 use lintel_lib_iced::widget::{button as iced_button, container, row, text};
-use lintel_lib_iced::{Alignment, Background, Border, Color, Element};
+use lintel_lib_iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::antd::tokens::AntTheme;
 use crate::antd::util::Size;
@@ -97,7 +97,9 @@ impl<'a, V: Copy + Eq + 'static, Message: Clone + 'static> From<Segmented<'a, V,
         t.text_secondary
       };
 
-      let btn_content = text(label).font(normal_font()).size(font_size).color(label_color);
+      let btn_content = container(text(label).font(normal_font()).size(font_size).color(label_color))
+        .height(Length::Fill)
+        .align_y(lintel_lib_iced::alignment::Vertical::Center);
 
       let mut btn = iced_button(btn_content)
         .height(height - 4.0)

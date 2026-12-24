@@ -185,7 +185,7 @@ impl MessageCenter {
             .font(normal_font())
             .size(t.font_size)
             .color(t.text),
-          iced_button(icon_inherit(Icon::Close, 11.0))
+          iced_button(crate::antd::util::fill_center(icon_inherit(Icon::Close, 11.0)))
             .padding(Padding::ZERO)
             .width(18.0)
             .height(18.0)

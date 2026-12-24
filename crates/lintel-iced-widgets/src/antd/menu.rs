@@ -193,7 +193,8 @@ impl<'a, Message: Clone + 'static> From<Menu<'a, Message>> for Element<'a, Messa
           let content = row(content_children)
             .spacing(10.0)
             .align_y(Alignment::Center)
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .height(Length::Fill);
 
           let mut btn = iced_button(content)
             .width(Length::Fill)
