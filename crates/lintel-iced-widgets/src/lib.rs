@@ -1,3 +1,4 @@
+pub mod antd;
 pub mod crash_view;
 pub mod helper;
 pub mod keyboard_boundary;

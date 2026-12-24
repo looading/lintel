@@ -65,6 +65,9 @@ where
   rotation: Rotation,
   opacity: f32,
   status: Status,
+  /// When true and the catalog style does not specify a color, use the
+  /// inherited renderer text color (so icons follow button hover/press).
+  inherit_text_color: bool,
 }
 
 impl<'a, Theme> Svg<'a, Theme>
@@ -82,6 +85,7 @@ where
       rotation: Rotation::default(),
       opacity: 1.0,
       status: Status::Idle,
+      inherit_text_color: false,
     }
   }
 
@@ -144,6 +148,16 @@ where
   /// and `1.0` meaning completely opaque.
   pub fn opacity(mut self, opacity: impl Into<f32>) -> Self {
     self.opacity = opacity.into();
+    self
+  }
+
+  /// Makes the icon adopt the inherited text color from the surrounding
+  /// widget style when no explicit catalog color is set.
+  ///
+  /// This lets icons inside buttons follow hover/press/disabled colors.
+  #[must_use]
+  pub fn inherit_text_color(mut self, inherit: bool) -> Self {
+    self.inherit_text_color = inherit;
     self
   }
 }
@@ -220,7 +234,7 @@ where
     _state: &Tree,
     renderer: &mut Renderer,
     theme: &Theme,
-    _style: &renderer::Style,
+    inherited_style: &renderer::Style,
     layout: Layout<'_>,
     cursor: mouse::Cursor,
     _viewport: &Rectangle,
@@ -255,11 +269,15 @@ where
 
     let style = theme.style(&self.class, status);
 
+    let color = style
+      .color
+      .or_else(|| self.inherit_text_color.then_some(inherited_style.text_color));
+
     let render = |renderer: &mut Renderer| {
       renderer.draw_svg(
         svg::Svg {
           handle: self.handle.clone(),
-          color: style.color,
+          color,
           rotation: self.rotation.radians(),
           opacity: self.opacity,
         },
