@@ -191,6 +191,10 @@ pub(crate) fn checked_path(path: &Path, directory: bool) -> Result<PathBuf> {
   let mut current = PathBuf::new();
   for part in absolute.components() {
     current.push(part.as_os_str());
+    // On Windows the prefix and RootDir together form the first directory.
+    if matches!(part, Component::Prefix(_)) {
+      continue;
+    }
     let metadata = fs::symlink_metadata(&current)?;
     #[cfg(windows)]
     {

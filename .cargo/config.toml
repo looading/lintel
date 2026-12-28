@@ -4,10 +4,14 @@ git-fetch-with-cli = true
 [env]
 WORKSPACE_ROOT = { value = ".", relative = true }
 
-[build]
+[target.'cfg(all())']
 rustflags = [
   "-Awarnings",
   "-Csymbol-mangling-version=v0",
-  "-Ctarget-feature=+crt-static",
   "-Cforce-frame-pointers=yes",
 ]
+
+# MSVC bundles use the static CRT. Linux proc macros and native desktop
+# libraries need dynamic linking.
+[target.'cfg(target_env = "msvc")']
+rustflags = ["-Ctarget-feature=+crt-static"]

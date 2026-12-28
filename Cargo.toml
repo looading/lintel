@@ -129,6 +129,10 @@ name = "services"
 required-features = ["services"]
 
 [[example]]
+name = "performance_smoke"
+required-features = ["services"]
+
+[[example]]
 name = "crash_reports"
 required-features = ["crash-reports", "public-iced"]
 

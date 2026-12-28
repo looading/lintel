@@ -4,7 +4,7 @@ Lintel 大仓内的 Rust 崩溃观测服务。与同仓上传器保持协议兼�
 
 ## 运行
 
-在大仓根目录执行：
+在 [Lintel 仓库](https://github.com/looading/lintel)根目录执行（CLI 附带的桌面框架源包不含服务端实现）：
 
 ```sh
 cargo run --locked --manifest-path crates/lintel-observe/Cargo.toml -- serve
@@ -47,7 +47,7 @@ curl --fail-with-body -H "Authorization: Bearer $OBS_ADMIN_TOKEN" \
 
 ## 部署与 API
 
-在本目录运行 `cp .env.example .env`，配置域名和两个不同的至少 24 字符随机令牌，准备好 DNS 与 80/443 入站，再运行 `docker compose up --build -d`。Caddy 提供 HTTPS；运行镜像只含服务二进制、系统库和证书，无 Python、Node 或 Rust 编译器。以非 root 运行，数据卷挂载 /data。已有部署要沿用原 Compose project 名（或显式挂载原卷），避免创建空卷。不要执行 down -v。原生服务环境变量 `OBS_HOST`、`OBS_PORT` 控制监听，默认 127.0.0.1:8787；本地执行 Cargo 不自动读取 .env。
+在本目录运行 `cp compose.env.example .env`，配置域名和两个不同的至少 24 字符随机令牌，准备好 DNS 与 80/443 入站，再运行 `docker compose up --build -d`。Caddy 提供 HTTPS；运行镜像只含服务二进制、系统库和证书，无 Python、Node 或 Rust 编译器。以非 root 运行，数据卷挂载 /data。已有部署要沿用原 Compose project 名（或显式挂载原卷），避免创建空卷。不要执行 down -v。原生服务环境变量 `OBS_HOST`、`OBS_PORT` 控制监听，默认 127.0.0.1:8787；本地执行 Cargo 不自动读取 .env。
 
 线上**看板**的 HTTP Basic 用户名 `observe`、密码为管理令牌；只经 HTTPS 使用。所有 `/api/` 路由用 `Authorization: Bearer <管理令牌>`，lintel 摄取使用独立的上传令牌，桌面端不应持有管理令牌。网页表单写入要求同源 Origin。此单节点版本面向同一组织，不提供租户间管理权限隔离。
 
