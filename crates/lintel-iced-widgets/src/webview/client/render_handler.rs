@@ -3,13 +3,14 @@ use crate::webview::{
   instance::{DragData, webview_states},
   widget::wake_render_waker,
 };
+mod damage;
 use arc_swap::ArcSwapOption;
 use cef::{rc::*, sys, *};
 use lintel_lib_iced::iced_wgpu::wgpu;
 use lintel_lib_iced::iced_wgpu::window::compositor::gpu_context;
 use lintel_lib_iced::{self as iced, window::ScreenInfo};
 use std::{
-  cell::{OnceCell, Ref, RefCell},
+  cell::{OnceCell, RefCell},
   collections::HashSet,
   fmt::Debug,
   ops::Deref,
@@ -26,6 +27,9 @@ use windows::Win32::{
 };
 
 static GPU_RENDER_LOGGED_BROWSERS: LazyLock<Mutex<HashSet<BrowserId>>> = LazyLock::new(Default::default);
+// Startup-only rollback: full CPU uploads and a cached BGRA render blit on Metal.
+static COMPAT_COPY: LazyLock<bool> =
+  LazyLock::new(|| std::env::var_os("LINTEL_CEF_OSR_COMPAT").as_deref() == Some("1".as_ref()));
 fn log_gpu_render_once(browser_id: BrowserId) {
   if let Ok(mut logged_browsers) = GPU_RENDER_LOGGED_BROWSERS.lock()
     && logged_browsers.insert(browser_id)
@@ -193,15 +197,20 @@ fn dirty_rects_cover_frame(rects: Option<&[cef::Rect]>, width: i32, height: i32)
 
 /// Cached GPU resources that are created once and reused across frames.
 struct CachedGpuResources {
+  device: wgpu::Device,
   sampler: wgpu::Sampler,
   bind_group_layout: wgpu::BindGroupLayout,
   full_texture_region_buffer: wgpu::Buffer,
+  #[cfg(target_os = "macos")]
+  bgra_blitter: OnceCell<wgpu::util::TextureBlitter>,
 }
 
 /// Cached texture for on_paint rendering path.
 /// Reused when dimensions haven't changed.
 struct CachedPaintTexture {
   texture: wgpu::Texture,
+  view: wgpu::TextureView,
+  full_binding: wgpu::BindGroup,
   width: u32,
   height: u32,
   format: wgpu::TextureFormat,
@@ -233,6 +242,7 @@ enum CefViewContent {
 pub struct CefViewWrapper {
   view: std::sync::Arc<CefView>,
   resize_enabled: bool,
+  latest: Option<std::sync::Arc<ArcSwapOption<CefView>>>,
 }
 
 impl CefViewWrapper {
@@ -240,11 +250,37 @@ impl CefViewWrapper {
     Self {
       view,
       resize_enabled: true,
+      latest: None,
     }
   }
 
   pub fn with_resize(view: std::sync::Arc<CefView>, resize_enabled: bool) -> Self {
-    Self { view, resize_enabled }
+    Self {
+      view,
+      resize_enabled,
+      latest: None,
+    }
+  }
+
+  pub fn follow(mut self, frames: std::sync::Arc<ArcSwapOption<CefView>>) -> Self {
+    self.latest = Some(frames);
+    self
+  }
+
+  fn frame_for_draw(&self) -> std::sync::Arc<CefView> {
+    // A redraw does not rebuild the widget tree. A replacement GPU/format can have
+    // identical layout but a new binding; keep the old snapshot only across layout changes.
+    self
+      .latest
+      .as_ref()
+      .and_then(|v| v.load_full())
+      .filter(|v| {
+        v.bind_group().is_some()
+          && v.display_size == self.view.display_size
+          && v.content_size == self.view.content_size
+          && v.bounds == self.view.bounds
+      })
+      .unwrap_or_else(|| self.view.clone())
   }
 
   fn should_resize(&self) -> bool {
@@ -903,6 +939,46 @@ fn convert_bgra_to_rgba(src: &[u8], dst: &mut Vec<u8>) {
 mod cpu_paint_tests {
   use super::*;
 
+  #[cfg(target_os = "macos")]
+  #[test]
+  #[ignore = "requires a native Metal adapter"]
+  fn metal_targets_isolate_equal_sized_popup_and_reset_history_on_device_change() {
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+      backends: wgpu::Backends::METAL,
+      ..Default::default()
+    });
+    let make_device = || {
+      let adapter = futures::executor::block_on(instance.request_adapter(&Default::default())).unwrap();
+      futures::executor::block_on(adapter.request_device(&Default::default()))
+        .unwrap()
+        .0
+    };
+    let (_, state, _, _) = IcyRenderHandler::new(
+      1.0,
+      cef::Rect::default(),
+      None,
+      Default::default(),
+      Default::default(),
+      None,
+    );
+    let dev = make_device();
+    let gpu = state.get_or_init_gpu(&dev);
+    let target = |gpu: &CachedGpuResources, layer| {
+      state.get_or_create_paint_texture(gpu, layer, 16, 16, wgpu::TextureFormat::Bgra8Unorm)
+    };
+    let (view, _) = target(&gpu, 0);
+    let (popup, _) = target(&gpu, 1);
+    assert_ne!(view.texture, popup.texture);
+    state.inner.borrow_mut().cpu_base = [true; 2];
+    state.clear_popup_view();
+    assert_eq!(state.inner.borrow().cpu_base, [true, false]);
+    assert_eq!(target(&gpu, 0).0.texture, view.texture);
+    assert_ne!(target(&gpu, 1).0.texture, popup.texture);
+    let next = state.get_or_init_gpu(&make_device());
+    assert_eq!(state.inner.borrow().cpu_base, [false; 2]);
+    assert_ne!(target(&next, 0).0.texture, view.texture);
+  }
+
   #[test]
   fn cpu_paint_lengths_reject_invalid_dimensions_and_upload_stride_overflow() {
     assert_eq!(software_paint_buffer_len(1, 1), Some(4));
@@ -1006,13 +1082,13 @@ impl IcyRenderHandler {
     let (ime_composition_tx, ime_composition_rx) = tokio::sync::mpsc::channel(10);
     let state = IcyRenderState {
       inner: std::rc::Rc::new(RefCell::new(RenderStateInner {
-        pixels: Vec::new(),
         view_rect,
         screen,
         view_origin: iced::Point::ORIGIN,
         native_window,
         composition_position: (0.0, 0.0),
-        cached_paint_texture: None,
+        paint_textures: [None, None],
+        cpu_base: [false; 2],
         popup_rect: None,
         popup_original_rect: None,
         last_frame_arrival_at: None,
@@ -1025,7 +1101,7 @@ impl IcyRenderHandler {
       })),
       hw_view,
       popup_view,
-      cached_gpu: std::rc::Rc::new(OnceCell::new()),
+      cached_gpu: Default::default(),
     };
     (
       Self {
@@ -1047,13 +1123,14 @@ pub struct RenderHandlerBuilder {
 
 /// Mutable value fields of `IcyRenderState`, grouped under a single `RefCell`.
 struct RenderStateInner {
-  pixels: Vec<u8>,
   view_rect: cef::Rect,
   screen: Option<iced::window::ScreenInfo>,
   view_origin: iced::Point,
   native_window: Option<isize>,
   composition_position: (f32, f32),
-  cached_paint_texture: Option<CachedPaintTexture>,
+  // PET_VIEW and PET_POPUP are independent images even when their sizes match.
+  paint_textures: [Option<std::rc::Rc<CachedPaintTexture>>; 2],
+  cpu_base: [bool; 2],
   popup_rect: Option<iced::Rectangle>,
   popup_original_rect: Option<iced::Rectangle>,
   last_frame_arrival_at: Option<Instant>,
@@ -1089,14 +1166,14 @@ pub struct IcyRenderState {
   pub(crate) hw_view: std::sync::Arc<ArcSwapOption<CefView>>,
   pub(crate) popup_view: std::sync::Arc<ArcSwapOption<CefView>>,
   /// Lazily-initialized GPU resources shared across paint callbacks.
-  cached_gpu: std::rc::Rc<OnceCell<CachedGpuResources>>,
+  cached_gpu: std::rc::Rc<RefCell<Option<std::rc::Rc<CachedGpuResources>>>>,
 }
 
 impl Debug for IcyRenderState {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
     let inner = self.inner.borrow();
     f.debug_struct("RenderState")
-      .field("pixels", &inner.pixels.len())
+      .field("view_rect", &inner.view_rect)
       .finish()
   }
 }
@@ -1141,10 +1218,18 @@ impl IcyRenderState {
   }
 
   pub fn set_device_scale_factor(&self, device_scale_factor: f32) {
-    if let Some(screen) = self.inner.borrow_mut().screen.as_mut() {
+    let mut inner = self.inner.borrow_mut();
+    if inner
+      .screen
+      .as_ref()
+      .is_none_or(|s| s.device_scale_factor as f32 != device_scale_factor)
+    {
+      inner.cpu_base = [false; 2];
+    }
+    if let Some(screen) = inner.screen.as_mut() {
       screen.device_scale_factor = device_scale_factor as _;
     } else {
-      self.inner.borrow_mut().screen = Some(ScreenInfo {
+      inner.screen = Some(ScreenInfo {
         size: (1, 1).into(),
         depth: 1.into(),
         device_scale_factor: device_scale_factor as _,
@@ -1162,6 +1247,7 @@ impl IcyRenderState {
   pub fn set_pending_resize_target(&self, size: iced::Size) {
     let mut inner = self.inner.borrow_mut();
     if inner.pending_resize.is_none_or(|pending| pending.size != size) {
+      inner.cpu_base[0] = false;
       inner.pending_resize = Some(PendingResizeDiagnostic {
         size,
         updated_at: Instant::now(),
@@ -1337,6 +1423,9 @@ impl IcyRenderState {
 
   pub fn set_popup_rect(&self, popup_rect: Option<iced::Rectangle>) {
     let mut inner = self.inner.borrow_mut();
+    if inner.popup_original_rect != popup_rect {
+      inner.cpu_base[1] = false;
+    }
     inner.popup_original_rect = popup_rect;
     inner.popup_rect = popup_rect.map(|mut popup_rect| {
       let view_width = inner.view_rect.width.max(0) as f32;
@@ -1366,6 +1455,8 @@ impl IcyRenderState {
 
   pub fn clear_popup_view(&self) {
     let mut inner = self.inner.borrow_mut();
+    inner.paint_textures[1] = None;
+    inner.cpu_base[1] = false;
     inner.popup_rect = None;
     inner.popup_original_rect = None;
     self.popup_view.store(None);
@@ -1402,14 +1493,12 @@ impl IcyRenderState {
     true
   }
 
-  #[allow(dead_code)]
-  pub fn pixels(&self) -> Ref<'_, Vec<u8>> {
-    Ref::map(self.inner.borrow(), |inner| &inner.pixels)
-  }
-
   /// Get or lazily create the shared sampler + bind_group_layout.
-  fn get_or_init_gpu(&self, device: &wgpu::Device) -> &CachedGpuResources {
-    self.cached_gpu.get_or_init(|| {
+  fn get_or_init_gpu(&self, device: &wgpu::Device) -> std::rc::Rc<CachedGpuResources> {
+    if let Some(cached) = self.cached_gpu.borrow().as_ref().filter(|v| v.device == *device) {
+      return cached.clone();
+    }
+    let resources = std::rc::Rc::new({
       use wgpu::util::DeviceExt as _;
 
       let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1459,29 +1548,39 @@ impl IcyRenderState {
       });
 
       CachedGpuResources {
+        device: device.clone(),
         sampler,
         bind_group_layout,
         full_texture_region_buffer,
+        #[cfg(target_os = "macos")]
+        bgra_blitter: OnceCell::new(),
       }
-    })
+    });
+    *self.cached_gpu.borrow_mut() = Some(resources.clone());
+    let mut inner = self.inner.borrow_mut();
+    inner.paint_textures = [None, None];
+    inner.cpu_base = [false; 2];
+    resources
   }
 
   fn get_or_create_paint_texture(
     &self,
-    device: &wgpu::Device,
+    gpu: &CachedGpuResources,
+    layer: usize,
     width: u32,
     height: u32,
     format: wgpu::TextureFormat,
-  ) -> Ref<'_, CachedPaintTexture> {
+  ) -> (std::rc::Rc<CachedPaintTexture>, bool) {
     {
       let inner = self.inner.borrow();
-      if let Some(ref texture) = inner.cached_paint_texture {
+      if let Some(ref texture) = inner.paint_textures[layer] {
         if texture.width == width && texture.height == height && texture.format == format {
-          return Ref::map(inner, |inner| inner.cached_paint_texture.as_ref().unwrap());
+          return (texture.clone(), true);
         }
       }
     }
 
+    let device = &gpu.device;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
       size: wgpu::Extent3d {
         width,
@@ -1499,16 +1598,42 @@ impl IcyRenderState {
       view_formats: &[],
     });
 
-    self.inner.borrow_mut().cached_paint_texture = Some(CachedPaintTexture {
+    let view = texture.create_view(&Default::default());
+    let full_binding = make_texture_binding(gpu, &view, &gpu.full_texture_region_buffer);
+    let target = std::rc::Rc::new(CachedPaintTexture {
       texture,
+      view,
+      full_binding,
       width,
       height,
       format,
     });
-    Ref::map(self.inner.borrow(), |inner| {
-      inner.cached_paint_texture.as_ref().unwrap()
-    })
+    let mut inner = self.inner.borrow_mut();
+    inner.paint_textures[layer] = Some(target.clone());
+    inner.cpu_base[layer] = false;
+    (target, false)
   }
+}
+
+fn make_texture_binding(gpu: &CachedGpuResources, view: &wgpu::TextureView, region: &wgpu::Buffer) -> wgpu::BindGroup {
+  gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+    label: Some("CEF owned texture binding"),
+    layout: &gpu.bind_group_layout,
+    entries: &[
+      wgpu::BindGroupEntry {
+        binding: 0,
+        resource: wgpu::BindingResource::TextureView(view),
+      },
+      wgpu::BindGroupEntry {
+        binding: 1,
+        resource: wgpu::BindingResource::Sampler(&gpu.sampler),
+      },
+      wgpu::BindGroupEntry {
+        binding: 2,
+        resource: region.as_entire_binding(),
+      },
+    ],
+  })
 }
 
 impl RenderHandlerBuilder {
@@ -1780,6 +1905,11 @@ impl ImplRenderHandler for RenderHandlerBuilder {
       debug_assert!(false, "unsupported paint element type");
       return;
     }
+    let layer = usize::from(is_popup);
+    self.handler.state.inner.borrow_mut().cpu_base[layer] = false;
+    if is_popup && self.handler.state.popup_rect().is_none() {
+      return;
+    }
     let frame_metadata_complete = accelerated_frame_metadata_is_complete(
       &info.extra.coded_size,
       &info.extra.visible_rect,
@@ -1905,45 +2035,36 @@ impl ImplRenderHandler for RenderHandlerBuilder {
         }
       }
     };
-    let texture_desc = wgpu::TextureDescriptor {
-      label: Some("Cef Texture"),
-      size: wgpu::Extent3d {
-        width: info.extra.coded_size.width as _,
-        height: info.extra.coded_size.height as _,
-        depth_or_array_layers: 1,
-      },
-      mip_level_count: 1,
-      sample_count: 1,
-      dimension: wgpu::TextureDimension::D2,
-      format: wgpu::TextureFormat::Bgra8Unorm,
-      usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
-      view_formats: &[],
+    let cached = self.handler.state.get_or_init_gpu(device);
+    let size = src_texture.size();
+    let format = if *COMPAT_COPY {
+      wgpu::TextureFormat::Bgra8Unorm
+    } else {
+      src_texture.format()
     };
-    // CEF can recycle the shared texture when this callback returns. Finish the blit
-    // here and publish only the destination, retaining the imported texture until the wait completes.
-    let cached_dst = self.handler.state.get_or_create_paint_texture(
-      device,
-      texture_desc.size.width,
-      texture_desc.size.height,
-      texture_desc.format,
-    );
-    let dst_texture = &cached_dst.texture;
-    let dst_view = dst_texture.create_view(&wgpu::TextureViewDescriptor {
-      label: Some("CEF Copy Texture View"),
-      ..Default::default()
-    });
+    let (dst, _) = self
+      .handler
+      .state
+      .get_or_create_paint_texture(&cached, layer, size.width, size.height, format);
+    // The CEF pool can overwrite the source as soon as we return. Finish its last GPU read here.
     {
       let mut copy = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
         label: Some("CEF Copy Texture Command"),
       });
 
-      // Use a blit-based copy so the source texture only needs TEXTURE_BINDING usage.
-      wgpu::util::TextureBlitter::new(device, texture_desc.format).copy(
-        device,
-        &mut copy,
-        &src_texture.create_view(&Default::default()),
-        &dst_view,
-      );
+      if *COMPAT_COPY {
+        cached
+          .bgra_blitter
+          .get_or_init(|| wgpu::util::TextureBlitter::new(device, format))
+          .copy(
+            device,
+            &mut copy,
+            &src_texture.create_view(&Default::default()),
+            &dst.view,
+          );
+      } else {
+        copy.copy_texture_to_texture(src_texture.as_image_copy(), dst.texture.as_image_copy(), size);
+      }
 
       let cmd = copy.finish();
       let wait = lintel_lib_iced::ui_perf::measure(
@@ -1957,11 +2078,17 @@ impl ImplRenderHandler for RenderHandlerBuilder {
         |elapsed| lintel_lib_iced::ui_perf::record_webview_gpu_poll_for_browser(browser_id.inner(), elapsed),
       );
       if let Err(err) = wait {
-        tracing::error!(?browser_id, ?err, "cannot wait for CEF IOSurface blit");
+        tracing::error!(?browser_id, ?err, "cannot complete CEF IOSurface copy");
         return;
       }
     }
-    let cached = self.handler.state.get_or_init_gpu(device);
+    if paint_start.is_some() {
+      lintel_lib_iced::ui_perf::increment_counter(if *COMPAT_COPY {
+        "cef_metal_blit"
+      } else {
+        "cef_metal_copy"
+      });
+    }
     let texture_region = normalized_texture_region(&info.extra.coded_size, &sampled_rect);
     let texture_region_buffer = (texture_region != [0.0, 0.0, 1.0, 1.0]).then(|| {
       use wgpu::util::DeviceExt as _;
@@ -1972,31 +2099,10 @@ impl ImplRenderHandler for RenderHandlerBuilder {
         usage: wgpu::BufferUsages::UNIFORM,
       })
     });
-    let texture_region_buffer = texture_region_buffer
-      .as_ref()
-      .unwrap_or(&cached.full_texture_region_buffer);
-
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-      label: Some("Cef Texture Bind Group"),
-      layout: &cached.bind_group_layout,
-      entries: &[
-        wgpu::BindGroupEntry {
-          binding: 0,
-          resource: wgpu::BindingResource::TextureView(&dst_view),
-        },
-        wgpu::BindGroupEntry {
-          binding: 1,
-          resource: wgpu::BindingResource::Sampler(&cached.sampler),
-        },
-        wgpu::BindGroupEntry {
-          binding: 2,
-          resource: texture_region_buffer.as_entire_binding(),
-        },
-      ],
-    });
-
-    // 诊断日志会更新 RenderStateInner，先释放缓存纹理的 RefCell 只读借用。
-    drop(cached_dst);
+    let bind_group = texture_region_buffer.as_ref().map_or_else(
+      || dst.full_binding.clone(),
+      |region| make_texture_binding(&cached, &dst.view, region),
+    );
 
     /*
     self
@@ -2078,6 +2184,12 @@ impl ImplRenderHandler for RenderHandlerBuilder {
     let is_popup = type_ == cef::sys::cef_paint_element_type_t::PET_POPUP.into();
     if !is_view && !is_popup {
       tracing::error!("invalid paint element type");
+      return;
+    }
+    let layer = usize::from(is_popup);
+    // Consume history before any possible rejection. Only a completed write re-establishes it.
+    let previous_applied = std::mem::take(&mut self.handler.state.inner.borrow_mut().cpu_base[layer]);
+    if is_popup && self.handler.state.popup_rect().is_none() {
       return;
     }
 
@@ -2163,65 +2275,61 @@ impl ImplRenderHandler for RenderHandlerBuilder {
         }
         return;
       }
-      let cached_tex =
+      let (cached_tex, reused) =
         self
           .handler
           .state
-          .get_or_create_paint_texture(device, width as u32, height as u32, texture_format);
+          .get_or_create_paint_texture(&cached, layer, width as u32, height as u32, texture_format);
+      let upload = damage::Upload::plan(
+        width as u32,
+        height as u32,
+        dirty_rects,
+        !*COMPAT_COPY && reused && previous_applied && (!is_view || !self.handler.state.has_pending_resize()),
+      );
+      let stride = 4 * width as u32;
 
       lintel_lib_iced::ui_perf::measure(
         || {
-          queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-              texture: &cached_tex.texture,
-              mip_level: 0,
-              origin: wgpu::Origin3d::ZERO,
-              aspect: wgpu::TextureAspect::All,
-            },
-            buffer_slice,
-            wgpu::TexelCopyBufferLayout {
-              offset: 0,
-              bytes_per_row: Some(4 * width as u32),
-              rows_per_image: Some(height as u32),
-            },
-            wgpu::Extent3d {
-              width: width as u32,
-              height: height as u32,
-              depth_or_array_layers: 1,
-            },
-          );
+          for region in upload.regions() {
+            queue.write_texture(
+              wgpu::TexelCopyTextureInfo {
+                texture: &cached_tex.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                  x: region.x,
+                  y: region.y,
+                  z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+              },
+              &buffer_slice[region.bytes(stride as usize)],
+              wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(stride),
+                rows_per_image: Some(region.height),
+              },
+              wgpu::Extent3d {
+                width: region.width,
+                height: region.height,
+                depth_or_array_layers: 1,
+              },
+            );
+          }
         },
         |elapsed| {
           lintel_lib_iced::ui_perf::record_webview_paint_for_browser(browser_id.inner(), "software_upload", elapsed)
         },
       );
 
-      let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("Cef Texture Bind Group"),
-        layout: &cached.bind_group_layout,
-        entries: &[
-          wgpu::BindGroupEntry {
-            binding: 0,
-            resource: wgpu::BindingResource::TextureView(&cached_tex.texture.create_view(
-              &wgpu::TextureViewDescriptor {
-                label: Some("Cef Texture View"),
-                ..Default::default()
-              },
-            )),
-          },
-          wgpu::BindGroupEntry {
-            binding: 1,
-            resource: wgpu::BindingResource::Sampler(&cached.sampler),
-          },
-          wgpu::BindGroupEntry {
-            binding: 2,
-            resource: cached.full_texture_region_buffer.as_entire_binding(),
-          },
-        ],
-      });
-
-      // 诊断日志会更新 RenderStateInner，先释放缓存纹理的 RefCell 只读借用。
-      drop(cached_tex);
+      self.handler.state.inner.borrow_mut().cpu_base[layer] = true;
+      if paint_start.is_some() {
+        lintel_lib_iced::ui_perf::increment_counter(if upload.full {
+          "cef_cpu_full_upload"
+        } else {
+          "cef_cpu_dirty_upload"
+        });
+      }
+      let bind_group = cached_tex.full_binding.clone();
       let popup_offset = if is_popup {
         self.handler.state.popup_offset()
       } else {
@@ -2267,11 +2375,11 @@ impl ImplRenderHandler for RenderHandlerBuilder {
       );
       if should_store_paint_frame {
         let handle = {
-          let mut inner = self.handler.state.inner.borrow_mut();
           lintel_lib_iced::ui_perf::measure(
             || {
-              convert_bgra_to_rgba(buffer_slice, &mut inner.pixels);
-              iced::widget::image::Handle::from_rgba(width as u32, height as u32, inner.pixels.clone())
+              let mut rgba = Vec::with_capacity(buffer_slice.len());
+              convert_bgra_to_rgba(buffer_slice, &mut rgba);
+              iced::widget::image::Handle::from_rgba(width as u32, height as u32, rgba)
             },
             |elapsed| {
               lintel_lib_iced::ui_perf::record_webview_paint_for_browser(
@@ -2516,8 +2624,9 @@ pub(crate) mod hw_renderer {
     type Primitive = Primitive;
 
     fn draw(&self, state: &Self::State, _cursor: iced::mouse::Cursor, bounds: iced::Rectangle) -> Self::Primitive {
+      let frame = self.frame_for_draw();
       Primitive::new(
-        self
+        frame
           .bind_group()
           .cloned()
           .expect("shader webview frame must come from accelerated paint"),
@@ -2525,10 +2634,10 @@ pub(crate) mod hw_renderer {
         bounds,
         self.content_size(),
         self.display_size(),
-        self.dirty_rect(),
+        frame.dirty_rect(),
         self.should_resize(),
-        self.swap_rb(),
-        self.is_popup(),
+        frame.swap_rb(),
+        frame.is_popup(),
       )
     }
 

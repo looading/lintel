@@ -42,7 +42,7 @@
       "required_features": [
         "public-cef"
       ],
-      "summary": "Embedded local pages, typed/async bridge commands, independent window sessions."
+      "summary": "Managed pages and typed bridge commands; macOS native_full_page(label) opts individual full-window pages into a CEF child NSView. Other pages use OSR."
     },
     {
       "symbol": "lintel::agent",
@@ -148,7 +148,7 @@
     },
     {
       "name": "public-cef",
-      "summary": "Public CEF embedded WebView path.",
+      "summary": "CEF 143: macOS Metal copy or opt-in full-window native NSView; CPU OSR uses damage-aware uploads. Windows shared GPU transport is not enabled.",
       "platforms": [
         "macos",
         "windows"

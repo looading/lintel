@@ -122,6 +122,8 @@ fn main() -> lintel::Result<()> {
 
 `.window(label, title, html)` 可配置多个本地窗口，`WebviewWindows::reopen(label)` 可重新打开已批准的本地页面。每次重开使用新实例和会话，旧页面的回调会被隔离。`async_command` 接收异步业务方法，JS 的 `invoke` 第三个参数支持 `AbortSignal` 和 `timeoutMs`，宿主期限由 `command_timeout` 配置。每个窗口分别限流，`window_permissions` 将命令授权绑定到具体窗口。完整示例见 [webview_windows.rs](examples/webview_windows.rs)。
 
+macOS 上，整页内容可在构建器上加 `.native_full_page("main")`，由真正的 CEF 子 NSView 填满窗口；不选的窗口继续走 OSR。需要 Iced 透明叠层或 `WebviewWindows::screenshot` 的页面请保留 OSR。[可运行的对照示例](examples/native_full_page.rs)与[选择、验证和回退说明](docs/webview-presentation.md)。
+
 ## 多进程服务
 
 可选 `multiprocess` feature 集成匹配版本的 Mojo IPC 与服务网络。主进程保留窗口和应用状态，独立服务进程实现 typed Mojom 接口；`.processes(HostConfig)` 将宿主注册到 AppContext，并在启动失败、正常退出和 relaunch 前等待服务回收。阻塞式启动、监管和回收在专用线程执行。
@@ -361,4 +363,4 @@ CEF、CLI 应用打包和自更新安装目前面向 macOS 与 Windows。Linux �
 | iced | 使用公开提交 `90037336` 加本仓库窗口、事件与资源生命周期补丁，源代码位于 `vendor/iced`。 [上游入口](https://github.com/iced-rs/iced/blob/90037336/winit/src/lib.rs) |
 | winit | 使用公开提交 `48116469`，提供窗口、输入和 URL 事件，主循环继续由 Lintel 管理。 [上游提交](https://github.com/iced-rs/winit/tree/48116469f15d3bc52b5e56bb516694be8882870d) |
 | wgpu | 使用公开 `v28.0.1` 对应提交 `a6d9d325`，为 iced 内容和 CEF 离屏内容合成提供 GPU 资源。 [上游版本](https://github.com/gfx-rs/wgpu/blob/v28.0.1/wgpu/Cargo.toml) |
-| CEF | 使用 `cef-rs` 提交 `348fef2` 与官方 CEF 143 运行时，macOS 沿用 Metal 纹理复制，Windows 采用已有 CPU OSR 路径。 [Metal 修复](https://github.com/tauri-apps/cef-rs/commit/348fef293fd48b053b6157cecc3e05c36d71d0ca) |
+| CEF | 使用 `cef-rs` 提交 `348fef2` 与官方 CEF 143。Mac OSR 默认同格式 Metal copy；CPU OSR 对持久目标做脏区上传。Windows 共享纹理仍处于[方案验证](docs/windows-osr-shared-texture.md)阶段。 [上游 Metal 导入](https://github.com/tauri-apps/cef-rs/commit/348fef293fd48b053b6157cecc3e05c36d71d0ca) |
