@@ -2,17 +2,17 @@ use std::{
   io,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
   },
   thread,
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use mojo_ipc::{Role, Runtime, system::message_pipe::MessageEndpoint};
 use mojo_service::{
-  AccessPolicy, ProcessEvent, ProcessId, ProcessSnapshot, ProcessSpec, ProcessSupervisor, ServiceDirectory,
-  ServiceManager,
+  AccessPolicy, ProcessEvent, ProcessId, ProcessSnapshot, ProcessSpec, ProcessState, ProcessSupervisor,
+  ServiceDirectory, ServiceManager,
 };
 use tokio::sync::{broadcast, oneshot, watch};
 
@@ -20,6 +20,98 @@ use crate::{DirectoryClient, TrustedRuntimeLibrary};
 
 /// 一个宿主生命周期内最多登记的服务进程数，包括已停止的登记项。
 pub const MAX_PROCESS_SPECS: usize = 16;
+
+#[derive(Default)]
+pub(crate) struct ProcessMetrics {
+  added: AtomicU64,
+  add_failed: AtomicU64,
+  stop_requested: AtomicU64,
+  stop_failed: AtomicU64,
+  poll_errors: AtomicU64,
+  events_emitted: AtomicU64,
+  ready_waits: AtomicU64,
+  ready_timeouts: AtomicU64,
+  ready_wait_total_us: AtomicU64,
+  ready_wait_max_us: AtomicU64,
+}
+
+/// 进程监管的有界计数与当前状态聚合；不包含进程身份、路径或错误文本。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcessMetricsSnapshot {
+  pub process_count: u64,
+  pub queued: u64,
+  pub starting: u64,
+  pub ready: u64,
+  pub stopping: u64,
+  pub backoff: u64,
+  pub stopped: u64,
+  pub failed: u64,
+  pub total_restarts: u64,
+  pub total_attempts: u64,
+  pub health_failures: u64,
+  pub added: u64,
+  pub add_failed: u64,
+  pub stop_requested: u64,
+  pub stop_failed: u64,
+  pub poll_errors: u64,
+  pub events_emitted: u64,
+  pub ready_waits: u64,
+  pub ready_timeouts: u64,
+  pub ready_wait_avg_ms: f64,
+  pub ready_wait_max_ms: f64,
+}
+
+impl ProcessMetrics {
+  fn record_ready_wait(&self, elapsed: Duration) {
+    let us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+    self.ready_waits.fetch_add(1, Ordering::Relaxed);
+    self.ready_wait_total_us.fetch_add(us, Ordering::Relaxed);
+    self.ready_wait_max_us.fetch_max(us, Ordering::Relaxed);
+  }
+
+  fn record_ready_timeout(&self) {
+    self.ready_timeouts.fetch_add(1, Ordering::Relaxed);
+  }
+
+  fn snapshot(&self, processes: &[ProcessSnapshot]) -> ProcessMetricsSnapshot {
+    let mut metrics = ProcessMetricsSnapshot {
+      process_count: processes.len() as u64,
+      added: self.added.load(Ordering::Relaxed),
+      add_failed: self.add_failed.load(Ordering::Relaxed),
+      stop_requested: self.stop_requested.load(Ordering::Relaxed),
+      stop_failed: self.stop_failed.load(Ordering::Relaxed),
+      poll_errors: self.poll_errors.load(Ordering::Relaxed),
+      events_emitted: self.events_emitted.load(Ordering::Relaxed),
+      ready_waits: self.ready_waits.load(Ordering::Relaxed),
+      ready_timeouts: self.ready_timeouts.load(Ordering::Relaxed),
+      ..Default::default()
+    };
+    for process in processes {
+      metrics.total_restarts = metrics.total_restarts.saturating_add(u64::from(process.restarts));
+      metrics.total_attempts = metrics.total_attempts.saturating_add(process.attempts);
+      metrics.health_failures = metrics
+        .health_failures
+        .saturating_add(u64::from(process.health_failures));
+      match process.state {
+        ProcessState::Queued => metrics.queued += 1,
+        ProcessState::Starting => metrics.starting += 1,
+        ProcessState::Ready => metrics.ready += 1,
+        ProcessState::Stopping => metrics.stopping += 1,
+        ProcessState::Backoff => metrics.backoff += 1,
+        ProcessState::Stopped => metrics.stopped += 1,
+        ProcessState::Failed => metrics.failed += 1,
+      }
+    }
+    let total_us = self.ready_wait_total_us.load(Ordering::Relaxed);
+    metrics.ready_wait_avg_ms = if metrics.ready_waits > 0 {
+      total_us as f64 / metrics.ready_waits as f64 / 1_000.0
+    } else {
+      0.0
+    };
+    metrics.ready_wait_max_ms = self.ready_wait_max_us.load(Ordering::Relaxed) as f64 / 1_000.0;
+    metrics
+  }
+}
 
 /// 应用宿主拥有的权限和进程配置；默认不授予宿主发布或连接权限。
 pub struct HostConfig {
@@ -178,6 +270,7 @@ struct Inner {
   completion: watch::Receiver<Completion>,
   snapshots: Arc<Mutex<Vec<ProcessSnapshot>>>,
   events: Arc<EventHub>,
+  metrics: Arc<ProcessMetrics>,
 }
 
 /// 可共享的监管句柄。最后一个句柄 Drop 只请求退出，不阻塞调用线程。
@@ -194,16 +287,26 @@ impl ProcessHost {
     let events = Arc::new(EventHub::new(config.event_capacity));
     let (completion, finished) = watch::channel(Completion::Running);
     let snapshots = Arc::new(Mutex::new(Vec::new()));
+    let metrics = Arc::new(ProcessMetrics::default());
     let stopped = Arc::new(AtomicBool::new(false));
     let (ready, initialized) = mpsc::sync_channel(1);
     let task_snapshots = snapshots.clone();
+    let task_metrics = metrics.clone();
     let task_stopped = stopped.clone();
     let task_events = events.clone();
     let worker = thread::Builder::new()
       .name("lintel-process-supervisor".into())
       .spawn(move || {
         let completion = CompletionGuard::new(completion, task_events.clone());
-        let result = supervise(config, receive, task_stopped, task_snapshots, task_events, ready);
+        let result = supervise(
+          config,
+          receive,
+          task_stopped,
+          task_snapshots,
+          task_events,
+          task_metrics,
+          ready,
+        );
         completion.finish(result);
       })?;
     let thread = worker.thread().clone();
@@ -223,6 +326,7 @@ impl ProcessHost {
       completion: finished,
       snapshots,
       events,
+      metrics,
     })))
   }
 
@@ -239,6 +343,19 @@ impl ProcessHost {
   }
   pub fn snapshot(&self, id: ProcessId) -> Option<ProcessSnapshot> {
     self.snapshots().into_iter().find(|s| s.id == id)
+  }
+
+  /// 当前进程状态聚合与累计监管计数；不包含身份字符串或错误文本。
+  pub fn metrics(&self) -> ProcessMetricsSnapshot {
+    self.0.metrics.snapshot(&self.snapshots())
+  }
+
+  pub(crate) fn record_ready_wait(&self, elapsed: Duration) {
+    self.0.metrics.record_ready_wait(elapsed);
+  }
+
+  pub(crate) fn record_ready_timeout(&self) {
+    self.0.metrics.record_ready_timeout();
   }
 
   /// 等待具名进程 Ready；订阅先于快照检查，返回后进程仍可能退出。
@@ -321,6 +438,7 @@ fn supervise(
   stopped: Arc<AtomicBool>,
   snapshots: Arc<Mutex<Vec<ProcessSnapshot>>>,
   events: Arc<EventHub>,
+  metrics: Arc<ProcessMetrics>,
   ready: mpsc::SyncSender<io::Result<(Runtime, DirectoryClient)>>,
 ) -> io::Result<()> {
   let initialize = || -> io::Result<_> {
@@ -347,6 +465,7 @@ fn supervise(
     }
   };
   cache(&supervisor, &ids, &snapshots);
+  metrics.added.fetch_add(ids.len() as u64, Ordering::Relaxed);
   if ready.send(Ok((runtime, directory))).is_err() {
     return supervisor.stop_all();
   }
@@ -367,15 +486,24 @@ fn supervise(
             } else {
               supervisor.add(spec).inspect(|id| ids.push(*id))
             };
+            match &result {
+              Ok(_) => metrics.added.fetch_add(1, Ordering::Relaxed),
+              Err(_) => metrics.add_failed.fetch_add(1, Ordering::Relaxed),
+            };
             // 先发布状态，再确认登记；收到 ID 的调用方可立即读取其快照。
             cache(&supervisor, &ids, &snapshots);
             let _ = reply.send(result);
           }
           Ok(Command::Stop(id, reply)) => {
+            metrics.stop_requested.fetch_add(1, Ordering::Relaxed);
             let result = supervisor.stop(id);
+            if result.is_err() {
+              metrics.stop_failed.fetch_add(1, Ordering::Relaxed);
+            }
             // 停止事件及成功回复的观察者必须先看见对应的最新状态。
             cache(&supervisor, &ids, &snapshots);
             let result = result.map(|event| {
+              metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
               let _ = events.send(event);
             });
             let _ = reply.send(result);
@@ -390,9 +518,16 @@ fn supervise(
       if stopped.load(Ordering::Acquire) {
         break;
       }
-      let polled = supervisor.poll()?;
+      let polled = match supervisor.poll() {
+        Ok(events) => events,
+        Err(error) => {
+          metrics.poll_errors.fetch_add(1, Ordering::Relaxed);
+          return Err(error);
+        }
+      };
       cache(&supervisor, &ids, &snapshots);
       for event in polled {
+        metrics.events_emitted.fetch_add(1, Ordering::Relaxed);
         let _ = events.send(event);
       }
       thread::park_timeout(config.poll_interval);
@@ -469,6 +604,21 @@ pub(crate) mod testing {
         .kind(),
       io::ErrorKind::BrokenPipe
     );
+  }
+
+  #[test]
+  fn metrics_count_ready_wait_and_empty_snapshot_without_identity_data() {
+    let metrics = ProcessMetrics::default();
+    metrics.record_ready_wait(Duration::from_millis(12));
+    metrics.record_ready_wait(Duration::from_millis(30));
+    metrics.record_ready_timeout();
+
+    let snapshot = metrics.snapshot(&[]);
+    assert_eq!(snapshot.process_count, 0);
+    assert_eq!(snapshot.ready_waits, 2);
+    assert_eq!(snapshot.ready_timeouts, 1);
+    assert!((snapshot.ready_wait_avg_ms - 21.0).abs() < f64::EPSILON);
+    assert_eq!(snapshot.ready_wait_max_ms, 30.0);
   }
 
   #[test]

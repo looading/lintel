@@ -1888,6 +1888,7 @@ dependencies = [
  "winit",
  "x11rb",
  "zbus 5.12.0",
+ "zbus_macros 5.13.2",
  "zeroize",
 ]
 

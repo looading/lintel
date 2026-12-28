@@ -6,7 +6,7 @@ use std::{
     Arc, Mutex, Weak,
     atomic::{AtomicBool, AtomicU64, Ordering},
   },
-  time::Duration,
+  time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -17,6 +17,7 @@ use lintel_core::{
 use lintel_iced_widgets::webview::{
   CefAction, ClientLifecyeleImpl, JsHandler, JsInvocation, LocalPagePolicy, RequestEvent,
 };
+use lintel_lib_iced::ui_perf;
 use lintel_shared_data::TransferData;
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -336,7 +337,10 @@ pub struct ServiceBuilder<'a> {
 
 impl<'a> ServiceBuilder<'a> {
   pub(crate) fn new(commands: &'a mut Commands, namespace: &str) -> Self {
-    Self { commands, namespace: namespace.to_owned() }
+    Self {
+      commands,
+      namespace: namespace.to_owned(),
+    }
   }
 
   fn command_name(&self, method: &str) -> String {
@@ -580,19 +584,32 @@ impl CommandHandler {
     host_generation: Option<u64>,
     stage: impl Fn(AdmissionStage),
   ) -> Result<()> {
-    ensure!(!self.session.closed.load(Ordering::Acquire), "LINTEL_CANCELLED");
-    let generation = host_generation.context("LINTEL_CANCELLED")?;
-    ensure!(
-      generation == self.session.generation.load(Ordering::Acquire),
-      "LINTEL_CANCELLED"
-    );
-    let envelope: serde_json::Value = payload.json()?;
+    if self.session.closed.load(Ordering::Acquire) {
+      ui_perf::increment_counter("bridge_cancelled");
+      ensure!(false, "LINTEL_CANCELLED");
+    }
+    let Some(generation) = host_generation else {
+      ui_perf::increment_counter("bridge_cancelled");
+      anyhow::bail!("LINTEL_CANCELLED");
+    };
+    if generation != self.session.generation.load(Ordering::Acquire) {
+      ui_perf::increment_counter("bridge_cancelled");
+      ensure!(false, "LINTEL_CANCELLED");
+    }
+    let envelope: serde_json::Value = match payload.json() {
+      Ok(envelope) => envelope,
+      Err(error) => {
+        ui_perf::increment_counter("bridge_invalid_input");
+        return Err(error);
+      }
+    };
     if name == "__lintel.cancel" {
       let id = envelope
         .get("id")
         .and_then(|id| id.as_str())
         .context("LINTEL_INVALID_INPUT")?;
       self.session.cancel_in_generation(id, generation)?;
+      ui_perf::increment_counter("bridge_cancel_request");
       reply.send(TransferData::from_json(()));
       return Ok(());
     }
@@ -609,11 +626,18 @@ impl CommandHandler {
     } else {
       (context_id, payload)
     };
-    let permit = Arc::clone(&self.session.slots)
-      .try_acquire_owned()
-      .context("LINTEL_BUSY")?;
+    let permit = match Arc::clone(&self.session.slots).try_acquire_owned() {
+      Ok(permit) => permit,
+      Err(_) => {
+        ui_perf::increment_counter("bridge_busy");
+        anyhow::bail!("LINTEL_BUSY");
+      }
+    };
     if let Some((principal, permissions)) = &self.permissions {
-      ensure!(permissions.allows(principal, name), "LINTEL_DENIED");
+      if !permissions.allows(principal, name) {
+        ui_perf::increment_counter("bridge_denied");
+        anyhow::bail!("LINTEL_DENIED");
+      }
     }
     let context = WebviewCommandContext {
       services: self.services.clone(),
@@ -622,20 +646,29 @@ impl CommandHandler {
       session: Arc::downgrade(&self.session),
       generation,
     };
-    let future = self.commands.entries.get(name).context("LINTEL_UNKNOWN_COMMAND")?(context, input, Some(permit));
+    let Some(command) = self.commands.entries.get(name) else {
+      ui_perf::increment_counter("bridge_unknown_command");
+      anyhow::bail!("LINTEL_UNKNOWN_COMMAND");
+    };
+    let future = command(context, input, Some(permit));
     let session = Arc::clone(&self.session);
     let key = id.clone();
     let response = reply.clone();
-    let mut pending = self
-      .session
-      .pending
-      .lock()
-      .map_err(|_| anyhow::anyhow!("LINTEL_BUSY"))?;
-    ensure!(
-      !self.session.closed.load(Ordering::Acquire) && self.session.generation.load(Ordering::Acquire) == generation,
-      "LINTEL_CANCELLED"
-    );
-    ensure!(!pending.contains_key(&id), "LINTEL_DUPLICATE_REQUEST");
+    let mut pending = match self.session.pending.lock() {
+      Ok(pending) => pending,
+      Err(_) => {
+        ui_perf::increment_counter("bridge_busy");
+        anyhow::bail!("LINTEL_BUSY");
+      }
+    };
+    if self.session.closed.load(Ordering::Acquire) || self.session.generation.load(Ordering::Acquire) != generation {
+      ui_perf::increment_counter("bridge_cancelled");
+      ensure!(false, "LINTEL_CANCELLED");
+    }
+    if pending.contains_key(&id) {
+      ui_perf::increment_counter("bridge_duplicate_request");
+      ensure!(false, "LINTEL_DUPLICATE_REQUEST");
+    }
     pending.insert(
       id.clone(),
       Pending {
@@ -654,25 +687,44 @@ impl CommandHandler {
     };
     let (open_start, await_start) = tokio::sync::oneshot::channel();
     let timeout = self.commands.timeout;
-    let task = self.tracker.spawn(
+    let task = match self.tracker.spawn(
       &self.runtime,
       TaskScope::page(self.window_scope, format!("bridge-{generation}")),
       async move {
         let _guard = guard;
         if !await_registered_start(await_start, &session, generation).await {
+          ui_perf::increment_counter("bridge_cancelled");
           return;
         }
+        let execution_start = Instant::now();
         let result = match tokio::time::timeout(timeout, future).await {
           Ok(result) => result,
-          Err(_) => Err(anyhow::anyhow!("LINTEL_TIMEOUT")),
+          Err(_) => {
+            ui_perf::increment_counter("bridge_timeout");
+            Err(anyhow::anyhow!("LINTEL_TIMEOUT"))
+          }
         };
+        ui_perf::record_business_stage("bridge_command", execution_start.elapsed());
+        if result.is_ok() {
+          ui_perf::increment_counter("bridge_completed");
+        } else {
+          ui_perf::increment_counter("bridge_handler_error");
+        }
         if !session.closed.load(Ordering::Acquire) && session.generation.load(Ordering::Acquire) == generation {
           response.send(result);
         } else {
+          ui_perf::increment_counter("bridge_cancelled");
           response.send(Err(anyhow::anyhow!("LINTEL_CANCELLED")));
         }
       },
-    )?;
+    ) {
+      Ok(task) => task,
+      Err(error) => {
+        ui_perf::increment_counter("bridge_spawn_failed");
+        return Err(error.into());
+      }
+    };
+    ui_perf::increment_counter("bridge_admitted");
     stage(AdmissionStage::Spawned);
     let mut pending = self
       .session

@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
+use lintel_lib_iced::ui_perf;
 
 /// 原生 URL 可以先于 NewEvents(Init) 到达。只在业务 setup 完成后投递有界消息。
 #[derive(Default)]
@@ -22,13 +23,19 @@ impl ActivationInbox {
     if self.ready {
       return Ok(Some(event));
     }
-    ensure!(self.pending.len() < 64, "pre-setup activation queue is full");
+    if self.pending.len() >= 64 {
+      ui_perf::record_queue_rejection("activation_inbox");
+      anyhow::bail!("pre-setup activation queue is full");
+    }
     self.pending.push_back(event);
+    ui_perf::set_queue_depth("activation_inbox", self.pending.len());
     Ok(None)
   }
   pub(crate) fn finish_setup(&mut self) -> Vec<crate::runtime::ActivationEvent> {
     self.ready = true;
-    self.pending.drain(..).collect()
+    let events = self.pending.drain(..).collect();
+    ui_perf::set_queue_depth("activation_inbox", 0);
+    events
   }
 }
 
