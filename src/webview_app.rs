@@ -38,6 +38,7 @@ pub fn webview_app() -> WebviewApplication {
     remote: None,
     commands: Commands::default(),
     windows: Vec::new(),
+    native_pages: BTreeSet::new(),
     plugins: Vec::new(),
     #[cfg(feature = "multiprocess")]
     processes: None,
@@ -132,6 +133,7 @@ pub struct WebviewApplication {
   remote: Option<RemoteWebPage>,
   commands: Commands,
   windows: Vec<Page>,
+  native_pages: BTreeSet<String>,
   plugins: Vec<PluginCreator>,
   #[cfg(feature = "multiprocess")]
   processes: Option<crate::process::HostConfig>,
@@ -202,6 +204,14 @@ impl WebviewApplication {
       title,
       html,
     });
+    self
+  }
+
+  /// Opt a configured, full-window page into CEF's native child NSView (macOS pilot).
+  /// Other labels keep OSR. Iced overlays and `WebviewWindows::screenshot` do not include this view.
+  /// Unknown labels and unsupported platforms return a startup error instead of silently changing mode.
+  pub fn native_full_page(mut self, label: impl Into<String>) -> Self {
+    self.native_pages.insert(label.into());
     self
   }
 
@@ -450,6 +460,16 @@ impl WebviewApplication {
     if !self.windows.is_empty() {
       validate_pages(&self.windows)?;
     }
+    ensure!(
+      self.native_pages.is_empty() || cfg!(target_os = "macos"),
+      "native_full_page currently requires macOS"
+    );
+    for label in &self.native_pages {
+      ensure!(
+        self.windows.iter().any(|p| &p.label == label) || (remote.is_some() && label == "main"),
+        "native_full_page refers to unknown WebView window {label:?}"
+      );
+    }
     for label in &self.permission_labels {
       let known_local = self.windows.iter().any(|page| &page.label == label);
       let known_remote = remote.is_some() && label == "main";
@@ -538,6 +558,7 @@ impl WebviewApplication {
           page.label.clone(),
           Blueprint {
             title: page.title,
+            native_full_page: self.native_pages.contains(&page.label),
             url,
             policy,
             resources: Arc::downgrade(&resources),
@@ -558,6 +579,7 @@ impl WebviewApplication {
           "main".to_string(),
           Blueprint {
             title: self.title,
+            native_full_page: self.native_pages.contains("main"),
             url,
             policy: Arc::new(policy),
             resources: Arc::downgrade(&resources),
@@ -720,6 +742,7 @@ struct WebviewResources {
 
 #[derive(Clone)]
 struct Blueprint {
+  native_full_page: bool,
   title: &'static str,
   url: Url,
   policy: Arc<dyn ClientLifecyeleImpl>,
@@ -935,6 +958,13 @@ impl WebviewWindows {
       .context("iced plugin service is unavailable")?;
     self.group.admit_reopen(label, |blueprint, instance| {
       let resources = blueprint.resources.upgrade().context("WebView host has stopped")?;
+      #[cfg(target_os = "macos")]
+      let mut browser = if blueprint.native_full_page {
+        CefBrowser::new_native_full_page()
+      } else {
+        CefBrowser::new()
+      };
+      #[cfg(not(target_os = "macos"))]
       let mut browser = CefBrowser::new();
       // Commands/BridgeSession 已拥有期限、取消和一次性回复，不能再用 widget 的
       // legacy 15 秒计时器提前结束合法命令。该策略在 browser 创建前固定。
@@ -1238,6 +1268,13 @@ impl WebviewWindow {
       self.session.observe_browser_action(&action);
     }
     match action {
+      CefAction::CreationFailed(reason) => {
+        self.notify(WebviewWindowEvent::OpenFailed {
+          description: reason.into(),
+        });
+        self.state = BrowserState::Closed;
+        return task.chain(self.close_window());
+      }
       CefAction::Created(browser, js) => {
         tracing::info!(?browser, label = self.label, "standalone CEF browser created");
         let close_requested = self.state == BrowserState::CloseAfterCreate;
@@ -1442,6 +1479,12 @@ impl IcedApplication for WebviewWindow {
       }
       Message::Capture(response) => {
         if let Some(response) = response.lock().unwrap().take() {
+          if self.browser.is_native_full_page() {
+            let _ = response.send(Err(
+              "Iced screenshot does not include a native full-page WebView".into(),
+            ));
+            return Task::none();
+          }
           if let Some(window) = self.window {
             let response = Arc::new(Mutex::new(Some(response)));
             let program_id = self.program_id;
@@ -1463,6 +1506,10 @@ impl IcedApplication for WebviewWindow {
           }
           let _ = response.send(Err("WebView window is closed".into()));
         }
+        Task::none()
+      }
+      Message::CloseRequested(id) if self.window == Some(*id) && self.browser.detach_native_if_close_ready() => {
+        self.state = BrowserState::Closing;
         Task::none()
       }
       Message::CloseRequested(id) if self.window == Some(*id) => self.request_close(),
@@ -1603,6 +1650,7 @@ if(enabled){
   fn empty_group(exit_on_last_window: bool) -> WindowGroup {
     let url = Url::parse("file:///tmp/lintel-registry-test.html").unwrap();
     let blueprint = Blueprint {
+      native_full_page: false,
       title: "test",
       url: url.clone(),
       policy: Arc::new(LocalPagePolicy::new(url)),

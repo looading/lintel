@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>CEF OSR 帧序与颜色探针</title><style>
+*{box-sizing:border-box}body{margin:0;background:#263646;color:white;font:15px system-ui}
+main{position:fixed;inset:14px auto auto 14px;padding:14px;background:#263646}
+output{display:inline-block;width:6em;font-variant-numeric:tabular-nums}#bits{display:flex;margin-top:8px}
+#bits i{width:7px;height:12px;background:black}#bits .on{background:white}
+aside{position:fixed;right:10px;bottom:10px;display:flex;background:white}aside i{width:24px;height:24px}
+</style></head><body><main><label>负载 <select id="mode"><option value="sparse">局部变化</option><option value="full">全画面</option><option value="pause">暂停</option></select></label>
+<p>帧号 <output id="id">0</output></p><div id="bits" aria-label="16 位帧号，最低位在左"></div></main>
+<aside aria-label="不透明红、绿、蓝和白底 50% 红"><i style="background:#f00"></i><i style="background:#0f0"></i><i style="background:#00f"></i><i style="background:rgba(255,0,0,.5)"></i></aside>
+<script>
+const mode=document.querySelector('#mode'), id=document.querySelector('#id'), bits=document.querySelector('#bits');
+if(['full','pause'].includes(location.hash.slice(1))) mode.value=location.hash.slice(1);
+const cells=Array.from({length:16},()=>bits.appendChild(document.createElement('i')));
+let n=0;
+function tick(){
+  if(mode.value!=='pause'){
+    n=(n+1)&65535;id.textContent=String(n);
+    cells.forEach((c,i)=>c.classList.toggle('on',Boolean(n&(1<<i))));
+    if(mode.value==='full')document.body.style.backgroundColor=`hsl(${n%360} 55% 34%)`;
+  }
+  requestAnimationFrame(tick);
+}
+mode.addEventListener('change',()=>{if(mode.value==='sparse')document.body.style.backgroundColor='#263646';});
+requestAnimationFrame(tick);
+</script></body></html>
