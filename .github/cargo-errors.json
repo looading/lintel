@@ -1,0 +1,29 @@
+{
+  "problemMatcher": [
+    {
+      "owner": "rustc",
+      "pattern": [
+        { "regexp": "^error\\[(E\\d+)\\]: (.+)$", "code": 1, "message": 2 },
+        { "regexp": "^\\s*--> (.+):(\\d+):(\\d+)\\s*$", "file": 1, "line": 2, "column": 3 }
+      ]
+    },
+    {
+      "owner": "cargo-build",
+      "pattern": [
+        { "regexp": "^error: (.+)$", "message": 1 }
+      ]
+    },
+    {
+      "owner": "native-build",
+      "pattern": [
+        { "regexp": "^\\s*(?:= note: )?((?:rust-lld: error:|ld(?:\\.lld)?:|.*fatal error (?:LNK|C)\\d+:|The system library |Package .* was not found|.*No space left on device).*)$", "message": 1 }
+      ]
+    },
+    {
+      "owner": "rust-test",
+      "pattern": [
+        { "regexp": "^test (\\S+ \\.\\.\\. FAILED)$", "message": 1 }
+      ]
+    }
+  ]
+}
