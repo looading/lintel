@@ -144,7 +144,19 @@ jobs:
           LINTEL_FMT_BASE: ${{ github.event.pull_request.base.sha }}
           MOJOM_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
         shell: bash
-        run: bash scripts/ci-local.sh ci-matrix
+        run: bash scripts/ci-local.sh ci-matrix 2>&1 | tee ci-matrix.log
+
+      - name: Commit matrix failure log for diagnosis
+        if: failure()
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          branch="ci-debug-${{ matrix.os }}"
+          git checkout -b "$branch" || git checkout "$branch"
+          git add ci-matrix.log
+          git commit -m "chore: capture matrix CI failure log" || true
+          git push origin HEAD:"$branch"
 
       - name: Upload failure artifacts
         if: failure()
