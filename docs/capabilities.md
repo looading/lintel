@@ -170,6 +170,8 @@ Linux Secret Service、SNI 托盘、X11 与 portal 快捷键后端已接入，�
 
 公开 CEF Windows 项目通过 `lintel::windows_cef_entry!(app_main)` 导出锁定版本的 RunWinMain，由同版官方 bootstrap 执行。普通 EXE 入口不能代替它；SDK/bootstrap/DLL/版本信息与沙箱指针必须匹配。CPU 主帧和 popup 沿用已有上传/绘制路径。见 [Windows starter](../templates/windows-webview/WINDOWS-CEF.md)。公开 CEF 默认不再注入绕过源隔离、混合内容或证书检查的开关，也不会自动开启调试 TCP 端口；原非公开模式保持兼容。
 
+Windows 全页可按标签选择 `.native_full_page(label)`。CEF 子 HWND 在自己的 UI 线程创建，按宿主客户区的物理像素缩放，关闭时等待 `OnBeforeClose`；其他标签仍使用 CPU OSR。共享 GPU 纹理和 CEF 打包状态不变。[实机对照入口](webview-presentation.md#windows-实机对照)检查子窗口、桥、缩放与重开；Windows 目标编译并不是这些行为的实测结果。
+
 启用 `lintel` 的 `updater` feature 可用 `lintel::updater`。Managed 安装支持 inspect/prune/uninstall，维护只处理 ownership 与哈希匹配的受管内容，保留业务数据、未知/修改文件以及活动、回滚和占用中的版本。健康确认是显式可选策略：更新时设置 WindowsStartupHealth，在新应用业务就绪点调用 `confirm_windows_startup()`；普通启动与 CEF helper 不读握手 stdin。确认绑定本次挑战、实际 Child、创建时间和候选版本，退出码 0 不算健康。具体保护范围和失败恢复见 [更新器文档](updater.md)。
 
 原生 Linux 框架的 `public-iced,linux-desktop` 组合已完成 x86_64 GNU 目标整包检查，C 依赖使用隔离的目标编译器和 sysroot；这验证源码和类型/依赖，不代替桌面运行。Windows CEF 的 API_ONLY 检查不包含 SDK 链接；bundled SQLite 的 Windows C 构建仍需要真实 MSVC SDK。

@@ -122,7 +122,7 @@ fn main() -> lintel::Result<()> {
 
 `.window(label, title, html)` 可配置多个本地窗口，`WebviewWindows::reopen(label)` 可重新打开已批准的本地页面。每次重开使用新实例和会话，旧页面的回调会被隔离。`async_command` 接收异步业务方法，JS 的 `invoke` 第三个参数支持 `AbortSignal` 和 `timeoutMs`，宿主期限由 `command_timeout` 配置。每个窗口分别限流，`window_permissions` 将命令授权绑定到具体窗口。完整示例见 [webview_windows.rs](examples/webview_windows.rs)。
 
-macOS 上，整页内容可在构建器上加 `.native_full_page("main")`，由真正的 CEF 子 NSView 填满窗口；不选的窗口继续走 OSR。需要 Iced 透明叠层或 `WebviewWindows::screenshot` 的页面请保留 OSR。[可运行的对照示例](examples/native_full_page.rs)与[选择、验证和回退说明](docs/webview-presentation.md)。
+整页内容可用 `.native_full_page("main")` 交给 CEF 子窗口：macOS 使用 NSView，实验性 Windows bootstrap 使用 HWND。按窗口标签选择；需要 Iced 叠层或 `WebviewWindows::screenshot` 的页面保留默认 OSR。见[呈现方式与两平台对照示例](docs/webview-presentation.md)。Windows 的 DLL、输入法和沙箱仍需实机验收。
 
 ## 多进程服务
 

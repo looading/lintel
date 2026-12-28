@@ -72,7 +72,8 @@ check_fmt() {
   if ((${#files[@]} == 0)); then
     echo "No changed Rust files to format-check."
   else
-    rustfmt --edition 2024 --check "${files[@]}"
+    # Each changed file is already listed. Don't descend into unchanged sibling modules.
+    rustfmt --edition 2024 --config skip_children=true --check "${files[@]}"
   fi
   finish_step
 }
@@ -221,6 +222,11 @@ test_cef_bridge() {
     Darwin*)
       run_cargo "CEF bridge contract tests" \
         test --locked --features public-cef --lib webview_bridge -- --test-threads=1
+      ;;
+    MINGW*|MSYS*|CYGWIN*)
+      # The SDK-independent HWND tests run in test_root with the other integration tests.
+      run_cargo "Windows CEF pilot DLL API check (no native link)" \
+        check --locked --example windows_cef_entry --features public-cef,cef/dox --target x86_64-pc-windows-msvc
       ;;
     *)
       echo "SKIP CEF bridge tests on $(uname -s); only the macOS lane is accepted for this contract"

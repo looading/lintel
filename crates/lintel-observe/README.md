@@ -47,7 +47,22 @@ curl --fail-with-body -H "Authorization: Bearer $OBS_ADMIN_TOKEN" \
 
 ## 部署与 API
 
-在本目录运行 `cp .env.example .env`，配置域名和两个不同的至少 24 字符随机令牌，准备好 DNS 与 80/443 入站，再运行 `docker compose up --build -d`。Caddy 提供 HTTPS；运行镜像只含服务二进制、系统库和证书，无 Python、Node 或 Rust 编译器。以非 root 运行，数据卷挂载 /data。已有部署要沿用原 Compose project 名（或显式挂载原卷），避免创建空卷。不要执行 down -v。原生服务环境变量 `OBS_HOST`、`OBS_PORT` 控制监听，默认 127.0.0.1:8787；本地执行 Cargo 不自动读取 .env。
+将以下 Compose 配置保存在源码目录外的私有文件中，例如 `~/.config/lintel-observe/production.env`（权限 `0600`）。设置域名，并给管理和上传各填一个不同的至少 24 字符随机令牌；其余可选项按需填写。
+
+```dotenv
+OBS_DOMAIN=crash.example.com
+OBS_ADMIN_TOKEN=
+OBS_INGEST_TOKEN=
+OBS_MINIDUMP_KEYS=
+OPENAI_API_KEY=
+OPENAI_BASE_URL=https://api.openai.com/v1
+OPENAI_MODEL=gpt-4o-mini
+OBS_BURST_COUNT=5
+OBS_SESSION_RATE_PCT=2
+OBS_MIN_SESSIONS=100
+```
+
+准备好 DNS 与 80/443 入站后，在本目录运行 `docker compose --env-file ~/.config/lintel-observe/production.env up --build -d`。Caddy 提供 HTTPS；运行镜像只含服务二进制、系统库和证书，无 Python、Node 或 Rust 编译器。以非 root 运行，数据卷挂载 /data。已有部署要沿用原 Compose project 名（或显式挂载原卷），避免创建空卷。不要执行 down -v。原生服务环境变量 `OBS_HOST`、`OBS_PORT` 控制监听，默认 127.0.0.1:8787；本地执行 Cargo 不自动读取 .env。
 
 线上**看板**的 HTTP Basic 用户名 `observe`、密码为管理令牌；只经 HTTPS 使用。所有 `/api/` 路由用 `Authorization: Bearer <管理令牌>`，lintel 摄取使用独立的上传令牌，桌面端不应持有管理令牌。网页表单写入要求同源 Origin。此单节点版本面向同一组织，不提供租户间管理权限隔离。
 

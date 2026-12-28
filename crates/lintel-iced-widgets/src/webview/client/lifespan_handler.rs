@@ -1,11 +1,13 @@
-use std::{fmt::Debug, ptr::null_mut};
+use std::{fmt::Debug, ptr::null_mut, sync::Arc};
 
+use atomic_take::AtomicTake;
 use cef::{ImplBrowser, ImplBrowserHost, ImplLifeSpanHandler, LifeSpanHandler, WrapLifeSpanHandler, rc::*, sys};
-use tokio::sync::mpsc::{Receiver, Sender};
+use tokio::sync::mpsc::{OwnedPermit, Receiver, Sender};
 
 use crate::webview::{
   BrowserId,
-  instance::{LaunchId, new_webview, remove_webview},
+  client::IcyClientState,
+  instance::{LaunchId, remove_webview, webview_states},
 };
 
 #[derive(Clone)]
@@ -52,19 +54,49 @@ impl Debug for LifeSpanEvent {
 #[derive(Clone)]
 pub struct IcyLifeSpanHandler {
   tx: Sender<LifeSpanEvent>,
-  launch_id: std::cell::RefCell<LaunchId>,
+  launch_id: LaunchId,
+  render_state: Option<Arc<AtomicTake<IcyClientState>>>,
+  #[cfg(target_os = "windows")]
+  native_parent: Option<isize>,
+  // A burst of rejected popup requests must not strand an accepted close.
+  main_close: Arc<AtomicTake<OwnedPermit<LifeSpanEvent>>>,
 }
 
 impl IcyLifeSpanHandler {
   pub fn new(launch_id: LaunchId) -> (Self, Receiver<LifeSpanEvent>) {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
+    let main_close = tx.clone().try_reserve_owned().expect("fresh life span queue");
     (
       Self {
         tx,
-        launch_id: std::cell::RefCell::new(launch_id),
+        launch_id,
+        render_state: None,
+        #[cfg(target_os = "windows")]
+        native_parent: None,
+        main_close: Arc::new(AtomicTake::new(main_close)),
       },
       rx,
     )
+  }
+
+  pub(super) fn with_render_state(mut self, state: IcyClientState) -> Self {
+    self.render_state = Some(Arc::new(AtomicTake::new(state)));
+    self
+  }
+
+  #[cfg(target_os = "windows")]
+  pub(super) fn with_native_parent(mut self, parent: Option<isize>) -> Self {
+    self.native_parent = parent;
+    self
+  }
+
+  fn closed(&self, browser_id: BrowserId, is_popup: bool) {
+    let event = LifeSpanEvent::Closed { browser_id };
+    if !is_popup && let Some(slot) = self.main_close.take() {
+      slot.send(event);
+    } else if let Err(err) = self.tx.try_send(event) {
+      tracing::warn!(?browser_id, is_popup, %err, "cannot send life span event");
+    }
   }
 }
 
@@ -135,23 +167,30 @@ impl ImplLifeSpanHandler for LifeSpanHandlerBuilder {
 
     let browser_id = browser.identifier().into();
     let is_popup = browser.is_popup() == 1;
-    let launch_id = *self.handler.launch_id.borrow();
+    let launch_id = self.handler.launch_id;
     let event = LifeSpanEvent::Created {
       launch_id,
       browser_id,
       is_popup,
     };
     tracing::info!(?event, "browser created in cef");
-    if self
-      .handler
-      .tx
-      .try_send(event)
-      .inspect_err(|err| {
-        tracing::warn!(?browser_id, is_popup, %err, "cannot send life span event");
-      })
-      .is_ok()
-    {
-      new_webview(launch_id, browser_id);
+    // OnAfterCreated can run on Windows TID_UI before the caller returns from
+    // CreateBrowser. Carry the OSR state with the client instead of posting it later.
+    if !is_popup && let Some(state) = self.handler.render_state.as_ref().and_then(|s| s.take()) {
+      webview_states().with_borrow_mut(|states| states.insert(browser_id, state));
+    }
+    if let Err(err) = self.handler.tx.try_send(event) {
+      tracing::warn!(?browser_id, is_popup, %err, "cannot send life span event");
+    }
+  }
+
+  #[cfg(target_os = "windows")]
+  fn do_close(&self, browser: Option<&mut cef::Browser>) -> i32 {
+    match (self.handler.native_parent, browser) {
+      (Some(parent), Some(browser)) if browser.is_popup() == 0 => {
+        crate::webview::instance::windows_native::defer_accepted_close(parent, browser.identifier().into()) as i32
+      }
+      _ => 0,
     }
   }
 
@@ -164,9 +203,7 @@ impl ImplLifeSpanHandler for LifeSpanHandlerBuilder {
     remove_webview(browser_id);
     let is_popup = browser.is_popup() == 1;
     tracing::info!(?browser_id, "browser closed");
-    if let Err(err) = self.handler.tx.try_send(LifeSpanEvent::Closed { browser_id }) {
-      tracing::warn!(?browser_id, is_popup, %err, "cannot send life span event");
-    }
+    self.handler.closed(browser_id, is_popup);
   }
 
   fn on_before_popup(
@@ -189,41 +226,6 @@ impl ImplLifeSpanHandler for LifeSpanHandlerBuilder {
     if let Some(browser) = browser
       && let Some(target_url) = target_url.map(|url| url.to_string())
     {
-      // let launch_id = LaunchId::unique();
-      // let (icy_client, handlers) = IcyClient::new(IcyClientConfig {
-      //   launch_id,
-      //   device_scale_factor: 2.0,
-      //   // FIXME: implement default rect
-      //   view_rect: cef::Rect {
-      //     width: 100,
-      //     height: 100,
-      //     ..Default::default()
-      //   },
-      //   screen: None,
-      //   as_js_runner: false,
-      //   preload: None,
-      // });
-      // let IcyClient { state, subscribers } = icy_client;
-
-      // if let Some(window_info) = window_info {
-      //   *window_info = cef::WindowInfo {
-      //     windowless_rendering_enabled: true as _,
-      //     shared_texture_enabled: true as _,
-      //     runtime_style: cef::sys::cef_runtime_style_t::CEF_RUNTIME_STYLE_ALLOY.into(),
-      //     ..Default::default()
-      //   };
-      // }
-      // if let Some(client) = client {
-      //   *client = ClientBuilder::build(handlers).into_raw();
-      // }
-      // if let Some(state) = state {
-      //   new_browser(launch_id, state);
-      // }
-      // if let Some(no_js_access) = no_javascript_access {
-      //   *no_js_access = false as _;
-      // }
-
-      // Todo：后面再考虑是否优化
       if let Err(err) = self.handler.tx.try_send(LifeSpanEvent::CreatePopup {
         browser_id: browser.identifier().into(),
         // subscribers: std::sync::Arc::new(AtomicTake::new(subscribers)),
@@ -258,5 +260,35 @@ impl ImplLifeSpanHandler for LifeSpanHandlerBuilder {
     if let Some(default_window) = use_default_window {
       *default_window = true as _;
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn main_close_survives_a_full_popup_queue_in_fifo_order() {
+    let (handler, mut events) = IcyLifeSpanHandler::new(LaunchId::unique());
+    let id = BrowserId::new(7);
+    let mut queued = 0;
+    while handler
+      .tx
+      .try_send(LifeSpanEvent::CreatePopup {
+        browser_id: id,
+        target_url: String::new(),
+      })
+      .is_ok()
+    {
+      queued += 1;
+    }
+    assert!(queued > 0);
+    // The callback's clone shares one reserved slot with the original handler.
+    handler.clone().closed(id, false);
+    for _ in 0..queued {
+      assert!(matches!(events.try_recv(), Ok(LifeSpanEvent::CreatePopup { .. })));
+    }
+    assert!(matches!(events.try_recv(), Ok(LifeSpanEvent::Closed { browser_id }) if browser_id == id));
+    assert!(events.try_recv().is_err());
   }
 }

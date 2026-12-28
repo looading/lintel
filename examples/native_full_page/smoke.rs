@@ -6,6 +6,7 @@ use lintel::{
   },
   iced::ui_perf,
 };
+#[cfg(target_os = "macos")]
 use objc2::Message as _;
 use std::{
   sync::{Arc, Mutex},
@@ -61,6 +62,7 @@ async fn viewport(w: &WebviewWindows, e: &Shared, target: [u32; 2]) -> Result<()
   )
 }
 
+#[cfg(target_os = "macos")]
 async fn inspect_and_resize(context: &AppContext, native: bool) -> Result<()> {
   let (tx, rx) = tokio::sync::oneshot::channel();
   context.run_on_app_main_thread(move || {
@@ -86,6 +88,65 @@ async fn inspect_and_resize(context: &AppContext, native: bool) -> Result<()> {
       size.width = 704.0;
       size.height = 496.0;
       win.setContentSize(size);
+      Ok(())
+    })();
+    let _ = tx.send(result);
+  })?;
+  rx.await?
+}
+
+#[cfg(target_os = "windows")]
+async fn inspect_and_resize(context: &AppContext, native: bool) -> Result<()> {
+  use windows::{
+    Win32::{
+      Foundation::RECT,
+      System::Threading::GetCurrentThreadId,
+      UI::{
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+          FindWindowExW, FindWindowW, GetClientRect, GetWindowRect, GetWindowThreadProcessId, SWP_NOACTIVATE,
+          SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+        },
+      },
+    },
+    core::w,
+  };
+  let (tx, rx) = tokio::sync::oneshot::channel();
+  context.run_on_app_main_thread(move || {
+    // Never resize another process's window, even if another pilot has the same title.
+    let result = (|| unsafe {
+      let parent = FindWindowW(None, w!("Lintel WebView Pilot"))?;
+      anyhow::ensure!(
+        GetWindowThreadProcessId(parent, None) == GetCurrentThreadId(),
+        "not this pilot's window"
+      );
+      let child = FindWindowExW(parent, None, w!("CefBrowserWindow"), None);
+      anyhow::ensure!(
+        child.is_ok() == native,
+        "native child hierarchy disagrees with requested mode"
+      );
+      let (mut client, mut outer) = (RECT::default(), RECT::default());
+      GetClientRect(parent, &mut client)?;
+      GetWindowRect(parent, &mut outer)?;
+      if let Ok(child) = child {
+        let mut inner = RECT::default();
+        GetClientRect(child, &mut inner)?;
+        anyhow::ensure!(inner == client, "CEF child does not fill the client area");
+      }
+      let dpi = GetDpiForWindow(parent) as i32;
+      anyhow::ensure!(dpi > 0, "missing window DPI");
+      let px = |dip: i32| (dip * dpi + 48) / 96;
+      let width = outer.right - outer.left - client.right + px(704);
+      let height = outer.bottom - outer.top - client.bottom + px(496);
+      SetWindowPos(
+        parent,
+        None,
+        0,
+        0,
+        width,
+        height,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+      )?;
       Ok(())
     })();
     let _ = tx.send(result);
@@ -147,6 +208,9 @@ async fn scenario(context: &AppContext, w: &WebviewWindows, e: &Shared, native: 
   let compat = std::env::var("LINTEL_CEF_OSR_COMPAT").as_deref() == Ok("1");
   if native {
     anyhow::ensure!(paints + metal + blit + full + partial == 0);
+  } else if cfg!(target_os = "windows") {
+    // Software Iced has no texture uploads. Both renderers must pass the pixel and damage checks above.
+    anyhow::ensure!(paints > 0 && metal == 0 && blit == 0 && (!compat || partial == 0));
   } else if std::env::var("LINTEL_CEF_OSR_CPU").as_deref() == Ok("1") {
     anyhow::ensure!(full > 0 && if compat { partial == 0 } else { partial > 0 });
   } else {

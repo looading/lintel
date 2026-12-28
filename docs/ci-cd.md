@@ -24,7 +24,7 @@ scripts/ci-local.sh tools      # 指标分析器、JS bridge、发布脚本自�
 scripts/ci-local.sh boundary   # native/WebView 依赖边界
 scripts/ci-local.sh root       # workspace 成员、agent、services 测试
 scripts/ci-local.sh platform   # 根包桌面特性与 lintel-desktop
-scripts/ci-local.sh cef        # macOS CEF bridge Rust + JS 契约
+scripts/ci-local.sh cef        # macOS bridge 测试；Windows 仅检查 pilot DLL 的 CEF API
 scripts/ci-local.sh perf-smoke # 真实窗口 3 秒并分析 manifest（需桌面会话）
 scripts/ci-local.sh independent
 scripts/ci-local.sh cli
@@ -41,6 +41,7 @@ scripts/ci-local.sh process
 - Node 18+：运行 `scripts/test-bridge.mjs`；未安装时本地脚本会跳过并明确提示。
 - Linux：需要 X11/Wayland、xkbcommon、ALSA/udev、D-Bus 等开发库；GitHub `ubuntu-24.04` runner 已在工作流中安装。
 - macOS/Windows：`desktop` 特性使用各自原生后端；Linux 使用 `linux-desktop` / `lintel-desktop --features linux`。
+- Windows 根包测试包含 `windows_native_child`：用隐藏的真实 HWND 检查父子/线程归属、调整大小和仅关闭子窗口，不依赖 CEF。矩阵另对 `windows_cef_entry` 做 `cef/dox` 类型检查；[真实 bootstrap 的对照步骤](webview-presentation.md#windows-实机对照)需要对应 SDK 和桌面会话。
 - CEF、签名、公证和真实 GUI smoke 需要额外 SDK、缓存或密钥，不放入普通 PR 门禁。
 
 ## GitHub Actions

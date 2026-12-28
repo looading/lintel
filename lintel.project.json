@@ -42,7 +42,7 @@
       "required_features": [
         "public-cef"
       ],
-      "summary": "Managed pages and typed bridge commands; macOS native_full_page(label) opts individual full-window pages into a CEF child NSView. Other pages use OSR."
+      "summary": "Managed pages and typed bridge commands; native_full_page(label) opts a window into a CEF child NSView on macOS or HWND on experimental bootstrapped Windows. Other pages use OSR."
     },
     {
       "symbol": "lintel::agent",
@@ -148,13 +148,13 @@
     },
     {
       "name": "public-cef",
-      "summary": "CEF 143: macOS Metal copy or opt-in full-window native NSView; CPU OSR uses damage-aware uploads. Windows shared GPU transport is not enabled.",
+      "summary": "CEF 143: native full-page child on macOS or experimental Windows; default OSR uses Metal or CPU on macOS and CPU on Windows. Windows shared GPU transport is not enabled.",
       "platforms": [
         "macos",
         "windows"
       ],
       "status": "implemented",
-      "validation_boundary": "macOS arm64 native evidence; Windows API_ONLY/static SDK checks only, native packaging remains gated."
+      "validation_boundary": "macOS arm64 native evidence; Windows x64 and ARM64 pilot API checks only. The pinned cef-rs fails its i686 binding check; SDK archive inspection does not establish native execution or packaging."
     },
     {
       "name": "desktop",

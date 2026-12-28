@@ -578,9 +578,7 @@ impl ClientEventSubscriber {
 }
 
 pub struct IcyClient {
-  pub state: Option<IcyClientState>,
   pub subscribers: ClientEventSubscriber,
-  pub lifecycle: Option<Arc<dyn ClientLifecyeleImpl>>,
 }
 
 #[derive(Clone, Debug)]
@@ -626,10 +624,10 @@ impl IcyClient {
     let (request_handler, request_rx) = IcyRequestHandler::new(lifecycle.clone(), partition_key.clone());
     let (display_handler, display_rx) = IcyDisplayHandler::new();
     if native_full_page {
+      #[cfg(target_os = "windows")]
+      let lifespan_handler = lifespan_handler.with_native_parent(native_window);
       return (
         Self {
-          state: None,
-          lifecycle,
           subscribers: ClientEventSubscriber {
             lifespan_rx,
             load_rx,
@@ -668,7 +666,6 @@ impl IcyClient {
     if as_js_runner {
       return (
         Self {
-          state: None,
           subscribers: ClientEventSubscriber {
             lifespan_rx,
             load_rx,
@@ -680,7 +677,6 @@ impl IcyClient {
             drag_rx,
             ime_composition_rx,
           },
-          lifecycle,
         },
         IcyClientHandlers {
           load_handler,
@@ -714,7 +710,7 @@ impl IcyClient {
     };
     let handlers = IcyClientHandlers {
       load_handler,
-      lifespan_handler,
+      lifespan_handler: lifespan_handler.with_render_state(state),
       request_handler,
       render_handler: Some(render_handler),
       context_menu_handler: Some(context_menu_handler),
@@ -725,14 +721,7 @@ impl IcyClient {
       permission_handler: Some(IcyPermissionHandler::new()),
       jsdialog_handler: Some(IcyJsdialogHandler::new()),
     };
-    (
-      Self {
-        state: Some(state),
-        subscribers,
-        lifecycle,
-      },
-      handlers,
-    )
+    (Self { subscribers }, handlers)
   }
 }
 

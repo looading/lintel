@@ -7,31 +7,30 @@ use cef::{
   sys, *,
 };
 
+use atomic_take::AtomicTake;
 use std::{ptr::null_mut, sync::Arc};
+use tokio::sync::oneshot;
 
 use crate::webview::{
   lifecycle::ClientLifecyeleImpl, request::resource_request_handler::ResourceRequestHandlerBuilder,
 };
 
-#[derive(Clone)]
-pub struct IcyRequestContextHandler {}
-
 pub(crate) struct RequestContextHandlerBuilder {
   object: *mut RcImpl<sys::cef_request_context_handler_t, Self>,
-  handler: IcyRequestContextHandler,
+  ready: Option<Arc<AtomicTake<oneshot::Sender<()>>>>,
   enable_safe_link: bool,
   resource_policy: Option<Arc<dyn ClientLifecyeleImpl>>,
 }
 
 impl RequestContextHandlerBuilder {
   pub(crate) fn build(
-    handler: IcyRequestContextHandler,
+    ready: Option<oneshot::Sender<()>>,
     enable_safe_link: bool,
     lifecycle: Option<Arc<dyn ClientLifecyeleImpl>>,
   ) -> RequestContextHandler {
     RequestContextHandler::new(Self {
       object: null_mut(),
-      handler,
+      ready: ready.map(|tx| Arc::new(AtomicTake::new(tx))),
       enable_safe_link,
       resource_policy: lifecycle.filter(|policy| policy.restricts_resources()),
     })
@@ -63,7 +62,7 @@ impl Clone for RequestContextHandlerBuilder {
 
     Self {
       object,
-      handler: self.handler.clone(),
+      ready: self.ready.clone(),
       enable_safe_link: self.enable_safe_link,
       resource_policy: self.resource_policy.clone(),
     }
@@ -168,6 +167,9 @@ impl ImplRequestContextHandler for RequestContextHandlerBuilder {
       {
         tracing::error!(key = CLIPBOARD_PREF, "cannot set clipboard preference");
       }
+    }
+    if let Some(tx) = self.ready.as_ref().and_then(|ready| ready.take()) {
+      let _ = tx.send(());
     }
   }
 
