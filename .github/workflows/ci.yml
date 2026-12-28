@@ -32,6 +32,15 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install nightly-2026-04-01 --profile minimal --component rustfmt
 
+      - name: Ensure Linux host target and Rust environment
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          rustc -vV
+          cargo -vV
+          rustup target list --installed
+          echo "RUSTFLAGS=${RUSTFLAGS:-<unset>}"
+
       - name: Install Linux native dependencies
         run: |
           sudo apt-get update
@@ -105,6 +114,15 @@ jobs:
 
       - name: Install pinned Rust toolchain
         run: rustup toolchain install nightly-2026-04-01 --profile minimal --component rustfmt
+
+      - name: Ensure Linux host target and Rust environment
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add x86_64-unknown-linux-gnu
+          rustc -vV
+          cargo -vV
+          rustup target list --installed
+          echo "RUSTFLAGS=${RUSTFLAGS:-<unset>}"
 
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
