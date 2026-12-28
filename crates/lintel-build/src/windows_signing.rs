@@ -188,10 +188,14 @@ pub(crate) fn checked_path(path: &Path, directory: bool) -> Result<PathBuf> {
     !absolute.components().any(|part| matches!(part, Component::ParentDir)),
     "parent traversal is not accepted for signing/staging paths"
   );
-  // Check from the filesystem root down. A Windows drive prefix by itself
-  // (especially the verbatim prefix returned by canonicalize) is not its root.
-  for current in absolute.ancestors().collect::<Vec<_>>().into_iter().rev() {
-    let metadata = fs::symlink_metadata(current)?;
+  let mut current = PathBuf::new();
+  for part in absolute.components() {
+    current.push(part.as_os_str());
+    // On Windows the prefix and RootDir together form the first directory.
+    if matches!(part, Component::Prefix(_)) {
+      continue;
+    }
+    let metadata = fs::symlink_metadata(&current)?;
     #[cfg(windows)]
     {
       use std::os::windows::fs::MetadataExt;
