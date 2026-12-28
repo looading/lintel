@@ -64,7 +64,17 @@ jobs:
       - name: Fast local CI
         env:
           LINTEL_FMT_BASE: ${{ github.event.pull_request.base.sha }}
-        run: bash scripts/ci-local.sh quick
+        run: bash scripts/ci-local.sh quick 2>&1 | tee ci-quick.log
+
+      - name: Commit quick failure log for diagnosis
+        if: failure()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b ci-debug-logs || git checkout ci-debug-logs
+          git add ci-quick.log
+          git commit -m "chore: capture quick CI failure log" || true
+          git push origin HEAD:ci-debug-logs
 
       - name: Upload diagnostic artifacts on failure
         if: failure()
