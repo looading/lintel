@@ -1,3 +1,5 @@
+pub(crate) mod events;
+
 use std::{
   collections::HashSet,
   fs::{self, File, OpenOptions, TryLockError},
@@ -21,7 +23,7 @@ const SNAPSHOT_LEASE: &str = "capture.lock";
 const MAX_PAGE: u32 = 500;
 const MAX_CONFIGURATION_BYTES: usize = 64 * 1024;
 const MAX_POLICY_WAIT: Duration = Duration::from_secs(30);
-const SCHEMA_VERSION: u32 = 1;
+const SCHEMA_VERSION: u32 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS settings (
@@ -70,7 +72,8 @@ const DISPLAY_STATE: &str = "CASE
 // Reused for automatic registration and claiming. The caller binds the authorized source IDs.
 const AUTOMATIC_ELIGIBILITY: &str = "
     :automatic AND r.source_id IN (SELECT value FROM json_each(:sources))
-    AND (:snapshots OR r.kind = 'fatal')
+    AND (r.kind = 'fatal' OR (:snapshots AND r.kind='manual_snapshot')
+         OR (:auto_events AND r.kind IN ('rust_panic','javascript_error','session')))
     AND (:historical OR r.captured_at > :effective_at)
 ";
 
@@ -107,6 +110,7 @@ pub(crate) struct UploadAttempt {
   pub metadata: String,
   pub size: u64,
   pub attempt: u32,
+  pub event: Option<String>,
 }
 
 pub(crate) enum UploadOutcome {
@@ -130,9 +134,10 @@ impl ReportStore {
     connection.pragma_update(None, "journal_mode", "WAL")?;
     let schema_version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     match schema_version {
-      0 => {
+      0 | 1 => {
         let transaction = connection.unchecked_transaction()?;
         transaction.execute_batch(SCHEMA)?;
+        transaction.execute_batch(events::SCHEMA)?;
         transaction.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         transaction.commit()?;
       }
@@ -192,13 +197,24 @@ impl ReportStore {
   fn from_config(config: ReportsConfig) -> Result<Self, ReportError> {
     let target = config.upload.as_ref().map(|target| hash(target.url.as_bytes()));
     let credential_generation = config.upload.as_ref().map(|target| target.credential_generation);
-    let revision = hash(serde_json::to_vec(&(
+    let mut revision = hash(serde_json::to_vec(&(
       &config.application_id,
       &config.sources,
       &config.limits,
       &target,
       credential_generation,
     ))?);
+    if config.upload.as_ref().is_some_and(|target| target.structured_events) {
+      revision = hash(format!("{revision}:events-v1"));
+    }
+    if let Some(target) = &config.upload
+      && !target.headers.is_empty()
+    {
+      revision = hash(serde_json::to_vec(&(
+        revision,
+        target.headers.keys().collect::<Vec<_>>(),
+      ))?);
+    }
     Ok(Self {
       config,
       revision,
@@ -247,6 +263,7 @@ impl ReportStore {
         source_error.get_or_insert(error);
       }
     }
+    self.import_panics(&mut connection, keep_scanning)?;
     source_error.map_or(Ok(()), Err)
   }
 
@@ -360,6 +377,9 @@ impl ReportStore {
     }
     let target = self.target.as_deref().ok_or(ReportError::MissingTarget)?;
     let before = self.status_on(&transaction, id)?;
+    if before.kind.is_event() && !self.events_enabled() {
+      return Err(ReportError::Unsupported);
+    }
     match before.status {
       ReportStatus::Uploaded(_) => return Ok(before),
       ReportStatus::Expired => return Err(ReportError::Expired),
@@ -441,8 +461,9 @@ impl ReportStore {
       UploadMode::Automatic => Ok(true),
       UploadMode::ManualOnly => Ok(connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM uploads u JOIN reports r ON r.id=u.report_id
-                 WHERE u.target_id=?1 AND u.manual=1 AND u.state IN ('queued','uploading') AND r.state='ready' AND r.retention_time>=?2)",
-        params![target, self.retention_cutoff()],
+                 WHERE u.target_id=?1 AND u.manual=1 AND u.state IN ('queued','uploading') AND r.state='ready' AND r.retention_time>=?2
+                 AND (?3 OR r.kind IN ('fatal','manual_snapshot')))",
+        params![target, self.retention_cutoff(), self.events_enabled()],
         |row| row.get(0),
       )?),
     }
@@ -494,10 +515,13 @@ impl ReportStore {
     }
     let target = self.target.as_deref().ok_or(ReportError::MissingTarget)?;
     let automatic = settings.policy.mode == UploadMode::Automatic;
+    let events = self.events_enabled();
+    let auto_events = events && settings.policy.include_structured_events;
     let sources = self.automatic_sources(&settings.policy)?;
     let cutoff = self.retention_cutoff();
     let values: &[(&str, &dyn rusqlite::ToSql)] = &[
       (":automatic", &automatic),
+      (":auto_events", &auto_events),
       (":sources", &sources),
       (":snapshots", &settings.policy.include_manual_snapshots),
       (":historical", &settings.policy.include_existing),
@@ -517,13 +541,15 @@ impl ReportStore {
     }
     let now = now_ms();
     let mut claim_values = values.to_vec();
+    claim_values.push((":events", &events));
     claim_values.push((":now", &now));
     let attempt = transaction
       .query_row(
         &format!(
-          "SELECT r.id, r.metadata, r.size, u.attempts FROM uploads u
+          "SELECT r.id, r.metadata, r.size, u.attempts, (SELECT body FROM event_bodies WHERE report_id=r.id) FROM uploads u
                 JOIN reports r ON u.report_id=r.id WHERE u.target_id=:target AND r.state='ready'
                 AND r.retention_time>=:cutoff AND u.state='queued' AND u.next_at<=:now
+                AND (:events OR r.kind IN ('fatal','manual_snapshot'))
                 AND (u.manual OR ({AUTOMATIC_ELIGIBILITY}))
                 ORDER BY u.next_at, r.retention_time, r.id LIMIT 1"
         ),
@@ -534,6 +560,7 @@ impl ReportStore {
             metadata: row.get(1)?,
             size: row.get(2)?,
             attempt: row.get::<_, u32>(3)? + 1,
+            event: row.get(4)?,
           })
         },
       )
@@ -586,6 +613,7 @@ impl ReportStore {
       .iter()
       .map(|source| source.id.as_str())
       .chain(std::iter::once(SNAPSHOT_SOURCE_ID))
+      .chain(events::SOURCES)
       .filter(|id| policy.sources.is_empty() || policy.sources.iter().any(|source| source == id))
       .collect();
     Ok(serde_json::to_string(&sources)?)
@@ -620,6 +648,12 @@ impl ReportStore {
       }
     }
     let id = incoming.metadata.report_id;
+    if incoming.metadata.source_id == "native-host"
+      && incoming.metadata.source == crate::ReportSource::Native
+      && incoming.metadata.kind == ReportKind::Fatal
+    {
+      incoming.metadata.session_id = self.native_session(connection, &incoming.backend_id)?;
+    }
     if incoming.size_bytes > self.config.limits.max_report_bytes {
       self.record_import_failure(connection, incoming, FailureReason::FileTooLarge)?;
       return Err(ReportError::FileTooLarge);
@@ -660,7 +694,7 @@ impl ReportStore {
     }
     fs::rename(staging.path(), objects.join(id.to_string()))?;
     sync_directory(&objects)?;
-    record_manifest(connection, incoming, "ready", None)?;
+    self.publish_manifest(connection, incoming)?;
     Ok(id)
   }
 
@@ -703,7 +737,7 @@ impl ReportStore {
       {
         return Err(ReportError::InvalidReport);
       }
-      record_manifest(connection, &manifest, "ready", None)?;
+      self.publish_manifest(connection, &manifest)?;
     }
     Ok(())
   }
@@ -757,6 +791,7 @@ impl ReportStore {
     }
     // Retain the expiry tombstone and the receiver receipt for an additional retention period.
     let tombstone_cutoff = cutoff.saturating_sub(duration_ms(self.config.limits.retention));
+    connection.execute("DELETE FROM host_sessions WHERE started<?1", [tombstone_cutoff])?;
     connection.execute(
       "DELETE FROM reports WHERE state='expired' AND retention_time<?1",
       [tombstone_cutoff],
@@ -944,6 +979,9 @@ fn kind_text(kind: ReportKind) -> &'static str {
   match kind {
     ReportKind::Fatal => "fatal",
     ReportKind::ManualSnapshot => "manual_snapshot",
+    ReportKind::RustPanic => "rust_panic",
+    ReportKind::JavascriptError => "javascript_error",
+    ReportKind::Session => "session",
   }
 }
 
@@ -986,6 +1024,7 @@ fn validate_config(config: &mut ReportsConfig) -> Result<(), ReportError> {
   for source in &config.sources {
     if !source.directory.is_absolute()
       || source.id == SNAPSHOT_SOURCE_ID
+      || events::SOURCES.contains(&source.id.as_str())
       || !importer::valid_text(&source.id, 128)
       || !sources.insert(&source.id)
     {
@@ -994,6 +1033,7 @@ fn validate_config(config: &mut ReportsConfig) -> Result<(), ReportError> {
   }
   validate_policy(config, &config.policy)?;
   if let Some(target) = &mut config.upload {
+    target.validate_headers()?;
     let url = reqwest::Url::parse(&target.url).map_err(|_| ReportError::InvalidConfiguration)?;
     if url.scheme() != "https"
       || url.host().is_none()
@@ -1025,7 +1065,9 @@ fn validate_policy(config: &ReportsConfig, policy: &UploadPolicy) -> Result<(), 
   let mut selected = HashSet::new();
   for source in &policy.sources {
     if !selected.insert(source)
-      || (source != SNAPSHOT_SOURCE_ID && !config.sources.iter().any(|allowed| allowed.id == *source))
+      || (source != SNAPSHOT_SOURCE_ID
+        && !events::SOURCES.contains(&source.as_str())
+        && !config.sources.iter().any(|allowed| allowed.id == *source))
     {
       return Err(ReportError::InvalidConfiguration);
     }

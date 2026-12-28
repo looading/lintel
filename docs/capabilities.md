@@ -140,6 +140,8 @@ Mojo 业务服务通过独立的 `CrashReportingWorker` 显式安装原生捕获
 
 ## 崩溃报告插件
 
+在报告插件上分别启用 panic、页面错误或宿主会话采集，详见[配置、传输和平台边界](crash-observability.md)。这些选项默认关闭。
+
 启用 `crash-reports` 后，原生单窗口、多窗口、WebView 和 `AppBuilder` 都通过 `.crash_reports(config)` 注册服务。应用在启动后从 `AppContext` 取得 `lintel::crash_reports::CrashReports`。在受管的异步任务中，可以用 `capture_now()` 生成快照、用 `list_reports(query)` 分页查询报告，并用 `status(id)` 查看状态。`request_upload(id)` 持久记录发送意图。收到并保存接收端回执后，状态才会变为 `Uploaded`。见 [crash_reports.rs](../examples/crash_reports.rs)。
 
 `CrashReportsConfig` 负责选择宿主捕获后端并授权报告目录。原生宿主和 Mojo worker 使用各自的本地捕获助手，CEF 继续使用 bundle 内的 Crashpad 配置。插件可读取应用授权的 worker 报告目录，worker 仍需自行启用捕获。macOS arm64 原生宿主可以在关闭致命捕获时单独开启非致命快照。CEF 和 Mojo worker 可导入致命报告，手动快照范围限于 macOS arm64 原生宿主。

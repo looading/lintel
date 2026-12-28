@@ -12,6 +12,7 @@ use std::{fmt, path::PathBuf, time::Duration};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub use store::events::{JavascriptError, JavascriptErrorKind, SessionCounts, SessionEnd, SessionId};
 pub use store::{ReportStore, SnapshotStaging};
 pub use uploader::{UploaderProcess, run_uploader};
 
@@ -54,6 +55,9 @@ pub enum ReportSource {
 pub enum ReportKind {
   Fatal,
   ManualSnapshot,
+  RustPanic,
+  JavascriptError,
+  Session,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -176,6 +180,9 @@ pub enum UploadMode {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct UploadPolicy {
   pub mode: UploadMode,
+  /// 旧版保存的自动上传授权只覆盖 dump，不扩展到消息和会话。
+  #[serde(default)]
+  pub include_structured_events: bool,
   pub include_manual_snapshots: bool,
   pub include_existing: bool,
   /// Stable authorized source IDs. An empty list selects all configured sources.
@@ -226,6 +233,10 @@ pub struct UploadTarget {
   url: String,
   bearer_token: Option<String>,
   credential_generation: u64,
+  #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+  structured_events: bool,
+  #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+  headers: std::collections::BTreeMap<String, String>,
 }
 
 impl UploadTarget {
@@ -234,6 +245,8 @@ impl UploadTarget {
       url: https_url.into(),
       bearer_token: None,
       credential_generation: 0,
+      structured_events: false,
+      headers: Default::default(),
     }
   }
 
@@ -242,6 +255,37 @@ impl UploadTarget {
     self.bearer_token = Some(token.into());
     self.credential_generation = generation;
     self
+  }
+
+  /// 接收端同时支持结构化事件 JSON 和原有 minidump multipart 时显式开启。
+  pub fn with_structured_events(mut self) -> Self {
+    self.structured_events = true;
+    self
+  }
+
+  /// 自建网关认证或租户头。值只经私有管道交给 uploader，轮换时递增 generation。
+  pub fn with_header(mut self, name: &str, value: impl Into<String>, generation: u64) -> Result<Self, ReportError> {
+    self.headers.insert(name.to_ascii_lowercase(), value.into());
+    self.credential_generation = generation;
+    self.validate_headers()?;
+    Ok(self)
+  }
+
+  fn validate_headers(&self) -> Result<(), ReportError> {
+    if self.headers.len() > 8
+      || (!self.headers.is_empty() && self.credential_generation == 0)
+      || self.headers.iter().any(|(name, value)| {
+        !(matches!(name.as_str(), "x-api-key" | "x-tenant-id") || name.starts_with("x-lintel-"))
+          || name.len() > 64
+          || reqwest::header::HeaderName::from_bytes(name.as_bytes()).is_err()
+          || value.is_empty()
+          || value.len() > 2048
+          || !value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+      })
+    {
+      return Err(ReportError::InvalidConfiguration);
+    }
+    Ok(())
   }
 }
 

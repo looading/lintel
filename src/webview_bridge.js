@@ -79,6 +79,27 @@
     });
   };
 
+  // 保留应用自己的 onerror/onunhandledrejection。桥接失败只丢弃本条，不递归上报。
+  const installErrorBridge = () => {
+    if (typeof window.addEventListener !== 'function') return;
+    let budget = 0, since = Date.now();
+    const report = (kind, message, line, column) => {
+      if (Date.now() - since >= 60000) { budget = 0; since = Date.now(); }
+      if (++budget > 30) return;
+      const coordinate = n => Number.isInteger(n) && n >= 0 && n <= 0xffffffff ? n : null;
+      // 512 个 UTF-16 单元在接收端 2048 字节上限内；不读取 URL、DOM 或任意对象属性。
+      const text = typeof message === 'string' ? message.slice(0, 512).replace(/[\uD800-\uDBFF]$/, '') : '(no message)';
+      void invoke('__lintel.js_error', {kind, message:text, line:coordinate(line), column:coordinate(column)}).catch(() => {});
+    };
+    window.addEventListener('error', e => {
+      if (typeof e.message === 'string') report('error', e.message, e.lineno, e.colno);
+    });
+    window.addEventListener('unhandledrejection', e => {
+      try { report('unhandled_rejection', e.reason instanceof Error ? e.reason.message : e.reason); } catch {}
+    });
+  };
+  /* lintel:enable-error-bridge */
+
   // ---- Rust -> JS 事件推送 -------------------------------------------------
   // Rust 通过 execute_javascript 调用 window.__lintelDispatch(event, payload)。
   // 页面侧用 lintel.on(event, cb) 订阅；回调只接收 payload。需要 Electron 风格

@@ -246,9 +246,9 @@ debug = 1
 
 [profile.release]
 lto = "thin"
-debug = false
-split-debuginfo = "off"
-strip = "debuginfo"
+debug = 2
+split-debuginfo = "packed"
+strip = "none"
 
 [patch.crates-io]
 winit = { git = "https://github.com/iced-rs/winit.git", rev = "48116469f15d3bc52b5e56bb516694be8882870d" }

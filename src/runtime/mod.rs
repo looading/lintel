@@ -313,9 +313,16 @@ impl AppBuilder {
     #[cfg(feature = "crash-reporting")]
     let _crash_reporter = crash.map(lintel_crash::CrashReporter::start).transpose()?;
     #[cfg(feature = "crash-reports")]
-    let reports_plugin = reports
-      .map(|config| crate::crash_reports::install(config, snapshot_app_is_native))
-      .transpose()?;
+    let (reports_plugin, mut report_run) = reports
+      .map(|config| {
+        crate::crash_reports::install(
+          config,
+          snapshot_app_is_native,
+          _crash_reporter.as_ref().map(|r| r.directory()),
+        )
+      })
+      .transpose()?
+      .unzip();
 
     let runtime = RuntimeOwner::new(Builder::new_multi_thread().enable_all().build()?);
     let _runtime = runtime.enter();
@@ -509,6 +516,10 @@ impl AppBuilder {
     }
     if let Some(code) = exit_code.filter(|code| *code != 0) {
       anyhow::bail!("application exited with status {code}");
+    }
+    #[cfg(feature = "crash-reports")]
+    if let Some(run) = &mut report_run {
+      run.clean();
     }
     Ok(())
   }

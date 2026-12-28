@@ -21,7 +21,9 @@ use anyhow::{Context, Result, ensure};
 use crash_handler::{CrashEventResult, CrashHandler};
 use minidumper::{Client, LoopAction, MinidumpBinary, Server, ServerHandler, SocketName};
 
+mod panic;
 mod snapshot;
+pub use panic::{PANIC_FORMAT, PanicAction, PanicConfig, PanicReporter};
 pub use snapshot::{SnapshotError, capture_snapshot, capture_snapshot_until, snapshot_helper_entry};
 
 pub const HELPER_SWITCH: &str = "--lintel-crash-helper";
@@ -351,7 +353,7 @@ fn connect_helper(
   }
 }
 
-fn private_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn private_file(path: &Path) -> std::io::Result<File> {
   let mut options = OpenOptions::new();
   options.write(true).create_new(true);
   #[cfg(unix)]
@@ -362,7 +364,7 @@ fn private_file(path: &Path) -> std::io::Result<File> {
   options.open(path)
 }
 
-fn private_tempdir(root: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
+pub(crate) fn private_tempdir(root: &Path, prefix: &str) -> std::io::Result<tempfile::TempDir> {
   let mut builder = tempfile::Builder::new();
   builder.prefix(prefix).rand_bytes(12);
   #[cfg(unix)]
@@ -378,7 +380,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
   file.sync_all()?;
   Ok(())
 }
-fn ensure_private_directory(path: &Path) -> Result<()> {
+pub(crate) fn ensure_private_directory(path: &Path) -> Result<()> {
   let metadata = fs::symlink_metadata(path)?;
   ensure!(
     metadata.is_dir() && !metadata.file_type().is_symlink(),

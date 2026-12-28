@@ -96,12 +96,14 @@ fn view(state: &State) -> Element<'_, Message> {
 fn main() -> lintel::Result<()> {
   let mut args = std::env::args_os().skip(1);
   let root = args.next().map(PathBuf::from).ok_or_else(|| {
-    anyhow::anyhow!("usage: crash_reports /absolute/data [--crash-helper PATH] [--snapshot-helper PATH] [--uploader PATH --endpoint HTTPS_URL] [--automatic-upload] [--import-cef PATH] [--capture-and-exit | --list-and-exit]")
+    anyhow::anyhow!("usage: crash_reports /absolute/data [--crash-helper PATH] [--snapshot-helper PATH] [--uploader PATH --endpoint HTTPS_URL] [--automatic-upload] [--observability] [--import-cef PATH] [--capture-and-exit | --list-and-exit]")
   })?;
   let mut config = CrashReportsConfig::new(APP_ID, env!("CARGO_PKG_VERSION"), root.join("reports"));
   let mut startup_action = None;
+  let mut observability = false;
   while let Some(option) = args.next() {
     match option.to_str() {
+      Some("--observability") => observability = true,
       Some("--automatic-upload") => config.reports.policy.mode = UploadMode::Automatic,
       Some("--capture-and-exit") => startup_action = Some(StartupAction::Capture),
       Some("--list-and-exit") => startup_action = Some(StartupAction::List),
@@ -146,6 +148,12 @@ fn main() -> lintel::Result<()> {
       }
       _ => anyhow::bail!("unrecognized crash report example option"),
     }
+  }
+  if observability {
+    config.track_sessions = true;
+    config.reports.policy.include_structured_events = true;
+    config.panic_action = Some(lintel::crash::PanicAction::Continue);
+    config.reports.upload = config.reports.upload.map(UploadTarget::with_structured_events);
   }
   lintel::application_with_context(
     move |context| {

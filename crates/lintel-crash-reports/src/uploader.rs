@@ -349,21 +349,36 @@ async fn send(store: &ReportStore, client: &Client, attempt: &UploadAttempt) -> 
   let Some(target) = &store.config.upload else {
     return UploadOutcome::Interrupted;
   };
-  let file = match store.open_upload_dump(attempt.id) {
-    Ok(file) if file.metadata().is_ok_and(|metadata| metadata.len() == attempt.size) => file,
-    _ => return UploadOutcome::Failed(FailureReason::InvalidDump),
-  };
-  let body = reqwest::Body::wrap_stream(ReaderStream::new(tokio::fs::File::from_std(file)));
-  let dump = Part::stream_with_length(body, attempt.size)
-    .file_name("report.dmp")
-    .mime_str("application/octet-stream");
-  let metadata = Part::text(attempt.metadata.clone()).mime_str("application/json");
-  let (Ok(dump), Ok(metadata)) = (dump, metadata) else {
-    return UploadOutcome::Failed(FailureReason::ReceiptProtocol);
-  };
   let key = hash(format!("{}\0{}", store.config.application_id, attempt.id));
-  let form = Form::new().part("metadata", metadata).part("dump", dump);
-  let mut request = client.post(&target.url).header("Idempotency-Key", key).multipart(form);
+  let mut request = client.post(&target.url).header("Idempotency-Key", key);
+  if let Some(body) = &attempt.event {
+    if !target.structured_events || body.len() as u64 != attempt.size {
+      return UploadOutcome::Failed(FailureReason::ReceiptProtocol);
+    }
+    // 两段 JSON 均来自已提交的队列记录，重试时保留相同内容。
+    request = request.header("Content-Type", "application/json").body(format!(
+      r#"{{"schema_version":1,"metadata":{},"event":{}}}"#,
+      attempt.metadata, body
+    ));
+  } else {
+    let file = match store.open_upload_dump(attempt.id) {
+      Ok(file) if file.metadata().is_ok_and(|metadata| metadata.len() == attempt.size) => file,
+      _ => return UploadOutcome::Failed(FailureReason::InvalidDump),
+    };
+    let body = reqwest::Body::wrap_stream(ReaderStream::new(tokio::fs::File::from_std(file)));
+    let dump = Part::stream_with_length(body, attempt.size)
+      .file_name("report.dmp")
+      .mime_str("application/octet-stream");
+    let metadata = Part::text(attempt.metadata.clone()).mime_str("application/json");
+    let (Ok(dump), Ok(metadata)) = (dump, metadata) else {
+      return UploadOutcome::Failed(FailureReason::ReceiptProtocol);
+    };
+    let form = Form::new().part("metadata", metadata).part("dump", dump);
+    request = request.multipart(form);
+  }
+  for (name, value) in &target.headers {
+    request = request.header(name, value);
+  }
   if let Some(token) = &target.bearer_token {
     request = request.bearer_auth(token);
   }
@@ -462,6 +477,15 @@ mod tests {
 
   #[tokio::test]
   async fn receipt_loss_reuses_idempotency_key_and_immutable_report_parts() {
+    receipt_retry(false).await;
+  }
+
+  #[tokio::test]
+  async fn structured_error_uses_json_and_same_durable_receipt_on_retry() {
+    receipt_retry(true).await;
+  }
+
+  async fn receipt_retry(event: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let rcgen::CertifiedKey { cert, signing_key } =
@@ -483,10 +507,33 @@ mod tests {
       UploadTarget::new(format!("https://localhost:{}/crashes", address.port()))
         .with_bearer_token("test-credential", 1),
     );
+    if event {
+      config.upload = config.upload.map(|target| {
+        target
+          .with_structured_events()
+          .with_header("X-Tenant-Id", "example", 1)
+          .unwrap()
+      });
+    }
     let store = ReportStore::open(config.clone()).unwrap();
-    fatal(&config, "report-upload", None, true);
-    store.collect().unwrap();
-    let id = store.list_reports(ReportQuery::default()).unwrap()[0].id;
+    let id = if event {
+      store
+        .record_javascript(
+          "2.0",
+          None,
+          crate::JavascriptError {
+            kind: crate::JavascriptErrorKind::UnhandledRejection,
+            message: "failed request".into(),
+            line: None,
+            column: None,
+          },
+        )
+        .unwrap()
+    } else {
+      fatal(&config, "report-upload", None, true);
+      store.collect().unwrap();
+      store.list_reports(ReportQuery::default()).unwrap()[0].id
+    };
     store.request_upload(id).unwrap();
     let version = store.settings().unwrap().version;
     let observed = std::thread::spawn(move || {
@@ -498,7 +545,7 @@ mod tests {
         tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let connection = rustls::ServerConnection::new(Arc::clone(&server)).unwrap();
         let mut stream = rustls::StreamOwned::new(connection, tcp);
-        requests.push(receive_request(&mut stream));
+        requests.push(receive_request(&mut stream, event));
         if attempt == 1 {
           let receipt = format!(r#"{{"schema_version":1,"report_id":"{id}","receipt_id":"durable"}}"#);
           let response = format!(
@@ -539,6 +586,14 @@ mod tests {
     assert!(!requests[0].0.is_empty());
     let dump = dump(&[(6, 168)]);
     for (_, body) in requests {
+      if event {
+        let envelope: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(envelope["metadata"]["report_id"], id.to_string());
+        assert_eq!(envelope["metadata"]["kind"], "javascript_error");
+        assert_eq!(envelope["event"]["message"], "failed request");
+        assert_eq!(envelope["event"]["kind"], "unhandled_rejection");
+        continue;
+      }
       assert!(
         body
           .windows(first.metadata.len())
@@ -590,7 +645,10 @@ mod tests {
     assert_eq!(store.status(id).unwrap().status, ReportStatus::Queued);
   }
 
-  fn receive_request(stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>) -> (String, Vec<u8>) {
+  fn receive_request(
+    stream: &mut rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+    event: bool,
+  ) -> (String, Vec<u8>) {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
@@ -598,6 +656,8 @@ mod tests {
     let mut length = 0;
     let mut key = String::new();
     let mut authorized = false;
+    let mut tenant = None;
+    let mut mime = String::new();
     loop {
       line.clear();
       assert!(reader.read_line(&mut line).unwrap() > 0);
@@ -610,10 +670,19 @@ mod tests {
         "content-length" => length = value.trim().parse().unwrap(),
         "idempotency-key" => key = value.trim().to_owned(),
         "authorization" => authorized = value.trim() == "Bearer test-credential",
+        "x-tenant-id" => tenant = Some(value.trim().to_owned()),
+        "content-type" => mime = value.trim().to_owned(),
         _ => {}
       }
     }
     assert!(authorized);
+    if event {
+      assert_eq!(mime, "application/json");
+      assert_eq!(tenant.as_deref(), Some("example"));
+    } else {
+      assert!(mime.starts_with("multipart/form-data"));
+      assert!(tenant.is_none());
+    }
     assert!((200..=4096).contains(&length));
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
