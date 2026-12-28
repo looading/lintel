@@ -4,5 +4,6 @@
 /build/
 /third_party/
 /.ai/
+/vendor/.prepare.lock
 .DS_Store
 /crates/*/target/

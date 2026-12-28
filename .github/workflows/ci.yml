@@ -1,0 +1,154 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  quick:
+    name: Fast gate (Ubuntu)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2026-04-01 --profile minimal --component rustfmt
+
+      - name: Install Linux native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxi-dev libxinerama-dev \
+            libxcursor-dev libgtk-3-dev libxdo-dev libdbus-1-dev dbus \
+            pkg-config perl make
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: nightly-2026-04-01
+          workspaces: |
+            .
+            crates/lintel-build
+            crates/lintel-cli
+            crates/lintel-crash
+            crates/lintel-crash-reports
+            crates/lintel-desktop
+            crates/lintel-desktop/native-platform
+            crates/lintel-process
+            crates/lintel-updater
+
+      - name: Fast local CI
+        env:
+          LINTEL_FMT_BASE: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci-local.sh quick 2>&1 | tee ci-quick.log
+
+      - name: Commit quick failure log for diagnosis
+        if: failure()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b ci-debug-logs || git checkout ci-debug-logs
+          git add ci-quick.log
+          git commit -m "chore: capture quick CI failure log" || true
+          git push origin HEAD:ci-debug-logs
+
+      - name: Upload diagnostic artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lintel-quick-failure-artifacts
+          path: |
+            build/**
+            crates/*/target/**/lintel-*.log
+          if-no-files-found: ignore
+
+  matrix:
+    name: Regression tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install nightly-2026-04-01 --profile minimal --component rustfmt
+
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libasound2-dev libudev-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxi-dev libxinerama-dev \
+            libxcursor-dev libgtk-3-dev libxdo-dev libdbus-1-dev dbus \
+            pkg-config perl make
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: nightly-2026-04-01
+          workspaces: |
+            .
+            crates/lintel-build
+            crates/lintel-cli
+            crates/lintel-crash
+            crates/lintel-crash-reports
+            crates/lintel-desktop
+            crates/lintel-desktop/native-platform
+            crates/lintel-process
+            crates/lintel-updater
+
+      - name: Root and independent crate tests
+        env:
+          LINTEL_FMT_BASE: ${{ github.event.pull_request.base.sha }}
+          MOJOM_PYTHON: ${{ runner.os == 'Windows' && 'python' || 'python3' }}
+        shell: bash
+        run: bash scripts/ci-local.sh ci-matrix
+
+      - name: Upload failure artifacts
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lintel-${{ matrix.os }}-failure-artifacts
+          path: |
+            build/**
+            crates/*/target/**/lintel-*.log
+          if-no-files-found: ignore

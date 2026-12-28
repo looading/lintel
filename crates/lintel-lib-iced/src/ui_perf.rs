@@ -23,6 +23,16 @@ const MAX_SLOW_EVENTS: usize = 30;
 const MAX_PENDING_SAMPLES: usize = 4096;
 const CONSUMER_REFRESH_INTERVAL: Duration = Duration::from_millis(500);
 const WEBVIEW_INTERACTION_SAMPLE_WINDOW: Duration = Duration::from_millis(500);
+const PROGRAM_COMMAND_QUEUE_NAME: &str = "program_command_pending";
+const MAIN_TASK_QUEUE_NAME: &str = "main_task_queue";
+const ACTIVATION_QUEUE_NAME: &str = "activation_inbox";
+const PROGRAM_COMMAND_QUEUE_CAPACITY: u64 = 256;
+const MAIN_TASK_QUEUE_CAPACITY: u64 = 1024;
+const ACTIVATION_QUEUE_CAPACITY: u64 = 64;
+const LATENCY_BUCKET_US: [u64; 25] = [
+  1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1_024, 2_048, 4_096, 8_192, 16_384, 32_768, 65_536, 131_072, 262_144, 524_288,
+  1_048_576, 2_097_152, 4_194_304, 8_388_608, 16_777_216,
+];
 
 static STORE: LazyLock<Mutex<PerfStore>> = LazyLock::new(|| Mutex::new(PerfStore::default()));
 static SAMPLE_BUFFER: LazyLock<Mutex<VecDeque<PerfSample>>> = LazyLock::new(|| Mutex::new(VecDeque::new()));
@@ -33,6 +43,24 @@ static ENABLED: AtomicBool = AtomicBool::new(false);
 static CONTROL_ALLOWED: AtomicBool = AtomicBool::new(false);
 static CONSUMER_STARTED: AtomicBool = AtomicBool::new(false);
 static SAMPLES_DROPPED: AtomicU64 = AtomicU64::new(0);
+static QUEUE_STATS: LazyLock<Mutex<HashMap<&'static str, QueueStats>>> = LazyLock::new(|| {
+  let mut queues = HashMap::new();
+  queues.insert(
+    PROGRAM_COMMAND_QUEUE_NAME,
+    QueueStats::with_capacity(PROGRAM_COMMAND_QUEUE_CAPACITY),
+  );
+  queues.insert(
+    MAIN_TASK_QUEUE_NAME,
+    QueueStats::with_capacity(MAIN_TASK_QUEUE_CAPACITY),
+  );
+  queues.insert(
+    ACTIVATION_QUEUE_NAME,
+    QueueStats::with_capacity(ACTIVATION_QUEUE_CAPACITY),
+  );
+  Mutex::new(queues)
+});
+static QUEUE_OVERFLOWS: LazyLock<Mutex<HashMap<&'static str, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static COUNTERS: LazyLock<Mutex<HashMap<&'static str, u64>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Default)]
 struct PerfStore {
@@ -87,8 +115,44 @@ struct PerfEntry {
   count: u64,
   total_us: u64,
   last_us: u64,
+  min_us: u64,
   max_us: u64,
   slow_count: u64,
+  histogram: LatencyHistogram,
+}
+
+#[derive(Default)]
+struct LatencyHistogram {
+  buckets: [u64; LATENCY_BUCKET_US.len()],
+}
+
+impl LatencyHistogram {
+  fn record(&mut self, elapsed_us: u64) {
+    let index = LATENCY_BUCKET_US
+      .iter()
+      .position(|boundary| elapsed_us <= *boundary)
+      .unwrap_or(LATENCY_BUCKET_US.len() - 1);
+    self.buckets[index] = self.buckets[index].saturating_add(1);
+  }
+
+  /// Return the upper boundary of the bucket containing the nearest-rank percentile.
+  ///
+  /// Values are intentionally approximate and bounded; exact samples are retained only for
+  /// slow events in `recent_slow`.
+  fn percentile_us(&self, percentile: f64, count: u64) -> u64 {
+    if count == 0 {
+      return 0;
+    }
+    let rank = ((percentile / 100.0) * count as f64).ceil().clamp(1.0, count as f64) as u64;
+    let mut cumulative = 0_u64;
+    for (index, bucket_count) in self.buckets.iter().enumerate() {
+      cumulative = cumulative.saturating_add(*bucket_count);
+      if cumulative >= rank {
+        return LATENCY_BUCKET_US[index];
+      }
+    }
+    LATENCY_BUCKET_US[LATENCY_BUCKET_US.len() - 1]
+  }
 }
 
 struct PerfSample {
@@ -97,7 +161,7 @@ struct PerfSample {
   browser_id: Option<i32>,
   elapsed_us: u64,
   threshold_ms: u64,
-  at: Instant,
+  at: Option<Instant>,
 }
 
 struct SlowEvent {
@@ -107,6 +171,23 @@ struct SlowEvent {
   elapsed_us: u64,
   threshold_ms: u64,
   at: Instant,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct QueueStats {
+  depth: u64,
+  capacity: u64,
+  rejected: u64,
+}
+
+impl QueueStats {
+  const fn with_capacity(capacity: u64) -> Self {
+    Self {
+      depth: 0,
+      capacity,
+      rejected: 0,
+    }
+  }
 }
 
 pub fn set_enabled(enabled: bool) {
@@ -194,6 +275,7 @@ fn record_metric_with_browser(
     }
   };
   let elapsed_us = elapsed.as_micros().min(u64::MAX as u128) as u64;
+  let is_slow = elapsed_us >= threshold_ms.saturating_mul(1_000);
   if samples.len() >= MAX_PENDING_SAMPLES {
     samples.pop_front();
     record_dropped_sample();
@@ -204,7 +286,7 @@ fn record_metric_with_browser(
     browser_id,
     elapsed_us,
     threshold_ms,
-    at: Instant::now(),
+    at: is_slow.then(Instant::now),
   });
 }
 
@@ -226,9 +308,13 @@ fn apply_sample(store: &mut PerfStore, sample: PerfSample) {
   entry.count += 1;
   entry.total_us = entry.total_us.saturating_add(sample.elapsed_us);
   entry.last_us = sample.elapsed_us;
+  if entry.count == 1 || sample.elapsed_us < entry.min_us {
+    entry.min_us = sample.elapsed_us;
+  }
   if sample.elapsed_us > entry.max_us {
     entry.max_us = sample.elapsed_us;
   }
+  entry.histogram.record(sample.elapsed_us);
   if sample.elapsed_us >= sample.threshold_ms * 1_000 {
     entry.slow_count += 1;
     store.slow_events.push(SlowEvent {
@@ -237,19 +323,12 @@ fn apply_sample(store: &mut PerfStore, sample: PerfSample) {
       browser_id: sample.browser_id,
       elapsed_us: sample.elapsed_us,
       threshold_ms: sample.threshold_ms,
-      at: sample.at,
+      at: sample.at.unwrap_or_else(Instant::now),
     });
     if store.slow_events.len() > MAX_SLOW_EVENTS {
       store.slow_events.remove(0);
     }
   }
-}
-
-fn drain_pending_samples() -> Vec<PerfSample> {
-  let Ok(mut samples) = SAMPLE_BUFFER.lock() else {
-    return vec![];
-  };
-  samples.drain(..).collect()
 }
 
 #[cfg(not(test))]
@@ -453,6 +532,108 @@ pub fn record_business_stage(name: &'static str, elapsed: Duration) {
   );
 }
 
+/// Register a bounded queue's capacity for observability.
+pub fn register_queue_capacity(name: &'static str, capacity: u64) {
+  if let Ok(mut queues) = QUEUE_STATS.try_lock() {
+    queues
+      .entry(name)
+      .and_modify(|stats| stats.capacity = capacity)
+      .or_insert_with(|| QueueStats::with_capacity(capacity));
+  }
+}
+
+/// Record the current depth of a named bounded queue.
+pub fn set_queue_depth(name: &'static str, depth: usize) {
+  if let Ok(mut queues) = QUEUE_STATS.try_lock() {
+    let stats = queues.entry(name).or_insert_with(|| QueueStats::with_capacity(0));
+    stats.depth = depth.min(u64::MAX as usize) as u64;
+  }
+}
+
+/// Set the program-command fallback queue depth.
+pub fn set_program_command_queue_depth(depth: usize) {
+  set_queue_depth(PROGRAM_COMMAND_QUEUE_NAME, depth);
+}
+
+/// Count a rejected program command because the fallback queue is full.
+pub fn record_program_command_rejection() {
+  record_queue_rejection(PROGRAM_COMMAND_QUEUE_NAME);
+}
+
+/// Count an admission rejection for a named bounded queue.
+pub fn record_queue_rejection(name: &'static str) {
+  if let Ok(mut queues) = QUEUE_STATS.try_lock() {
+    let stats = queues.entry(name).or_insert_with(|| QueueStats::with_capacity(0));
+    stats.rejected = stats.rejected.saturating_add(1);
+  }
+}
+
+/// Add dropped events to a named main-thread/event queue overflow counter.
+pub fn record_queue_overflow(name: &'static str, count: u64) {
+  if count == 0 {
+    return;
+  }
+  if let Ok(mut overflows) = QUEUE_OVERFLOWS.try_lock() {
+    let entry = overflows.entry(name).or_insert(0);
+    *entry = entry.saturating_add(count);
+  }
+}
+
+fn queue_metrics() -> Vec<QueueMetric> {
+  QUEUE_STATS
+    .lock()
+    .map(|queues| {
+      let mut metrics: Vec<_> = queues
+        .iter()
+        .map(|(name, stats)| QueueMetric {
+          name: (*name).to_string(),
+          depth: stats.depth,
+          capacity: stats.capacity,
+          rejected: stats.rejected,
+        })
+        .collect();
+      metrics.sort_by(|a, b| a.name.cmp(&b.name));
+      metrics
+    })
+    .unwrap_or_default()
+}
+
+fn queue_overflow_metrics() -> Vec<(String, u64)> {
+  QUEUE_OVERFLOWS
+    .lock()
+    .map(|overflows| {
+      let mut metrics: Vec<_> = overflows
+        .iter()
+        .map(|(name, count)| ((*name).to_string(), *count))
+        .collect();
+      metrics.sort_by(|a, b| a.0.cmp(&b.0));
+      metrics
+    })
+    .unwrap_or_default()
+}
+
+/// Increment a bounded, statically named framework counter.
+pub fn increment_counter(name: &'static str) {
+  if let Ok(mut counters) = COUNTERS.try_lock() {
+    let count = counters.entry(name).or_insert(0);
+    *count = count.saturating_add(1);
+  }
+}
+
+fn counter_metrics() -> Vec<(String, u64)> {
+  COUNTERS
+    .lock()
+    .map(|counters| {
+      let mut metrics: Vec<_> = counters
+        .iter()
+        .map(|(name, count)| ((*name).to_string(), *count))
+        .collect();
+      metrics.sort_by(|a, b| a.0.cmp(&b.0));
+      metrics
+    })
+    .unwrap_or_default()
+}
+
 #[derive(Debug, Clone)]
 pub struct UiPerfEntry {
   pub kind: String,
@@ -460,7 +641,11 @@ pub struct UiPerfEntry {
   pub browser_id: Option<i32>,
   pub count: u64,
   pub last_ms: f64,
+  pub min_ms: f64,
   pub avg_ms: f64,
+  pub p50_ms: f64,
+  pub p95_ms: f64,
+  pub p99_ms: f64,
   pub max_ms: f64,
   pub slow_count: u64,
 }
@@ -479,9 +664,20 @@ pub struct UiJankEvent {
 pub type SlowEventEntry = UiJankEvent;
 
 #[derive(Debug, Clone)]
+pub struct QueueMetric {
+  pub name: String,
+  pub depth: u64,
+  pub capacity: u64,
+  pub rejected: u64,
+}
+
+#[derive(Debug, Clone)]
 pub struct UiPerfSnapshot {
   pub entries: Vec<UiPerfEntry>,
   pub recent_slow: Vec<UiJankEvent>,
+  pub queues: Vec<QueueMetric>,
+  pub queue_overflows: Vec<(String, u64)>,
+  pub counters: Vec<(String, u64)>,
   pub dropped_samples: u64,
   pub enabled: bool,
 }
@@ -490,6 +686,9 @@ fn empty_snapshot() -> UiPerfSnapshot {
   UiPerfSnapshot {
     entries: vec![],
     recent_slow: vec![],
+    queues: queue_metrics(),
+    queue_overflows: queue_overflow_metrics(),
+    counters: counter_metrics(),
     dropped_samples: SAMPLES_DROPPED.load(Ordering::Relaxed),
     enabled: is_enabled(),
   }
@@ -515,7 +714,16 @@ pub fn snapshot() -> UiPerfSnapshot {
   cached_snapshot()
 }
 
+fn drain_pending_samples() -> Vec<PerfSample> {
+  let Ok(mut samples) = SAMPLE_BUFFER.lock() else {
+    return vec![];
+  };
+  samples.drain(..).collect()
+}
+
 fn refresh_cached_snapshot() {
+  // Release the producer buffer before aggregating so UI samples only contend
+  // for a short drain critical section.
   let pending_samples = drain_pending_samples();
   let Ok(mut store) = STORE.lock() else {
     return;
@@ -533,7 +741,11 @@ fn refresh_cached_snapshot() {
       browser_id: key.browser_id,
       count: e.count,
       last_ms: us_to_ms(e.last_us),
+      min_ms: us_to_ms(e.min_us),
       avg_ms: e.total_us.checked_div(e.count).map(us_to_ms).unwrap_or_default(),
+      p50_ms: us_to_ms(e.histogram.percentile_us(50.0, e.count)),
+      p95_ms: us_to_ms(e.histogram.percentile_us(95.0, e.count)),
+      p99_ms: us_to_ms(e.histogram.percentile_us(99.0, e.count)),
       max_ms: us_to_ms(e.max_us),
       slow_count: e.slow_count,
     })
@@ -559,6 +771,9 @@ fn refresh_cached_snapshot() {
   let snapshot = UiPerfSnapshot {
     entries,
     recent_slow,
+    queues: queue_metrics(),
+    queue_overflows: queue_overflow_metrics(),
+    counters: counter_metrics(),
     dropped_samples: SAMPLES_DROPPED.load(Ordering::Relaxed),
     enabled: is_enabled(),
   };
@@ -576,6 +791,9 @@ fn cached_snapshot() -> UiPerfSnapshot {
     .unwrap_or_else(|_| UiPerfSnapshot {
       entries: vec![],
       recent_slow: vec![],
+      queues: queue_metrics(),
+      queue_overflows: queue_overflow_metrics(),
+      counters: counter_metrics(),
       dropped_samples: SAMPLES_DROPPED.load(Ordering::Relaxed),
       enabled: is_enabled(),
     })
@@ -586,6 +804,27 @@ pub fn reset() {
     samples.clear();
   }
   SAMPLES_DROPPED.store(0, Ordering::Relaxed);
+  if let Ok(mut queues) = QUEUE_STATS.lock() {
+    queues.clear();
+    queues.insert(
+      PROGRAM_COMMAND_QUEUE_NAME,
+      QueueStats::with_capacity(PROGRAM_COMMAND_QUEUE_CAPACITY),
+    );
+    queues.insert(
+      MAIN_TASK_QUEUE_NAME,
+      QueueStats::with_capacity(MAIN_TASK_QUEUE_CAPACITY),
+    );
+    queues.insert(
+      ACTIVATION_QUEUE_NAME,
+      QueueStats::with_capacity(ACTIVATION_QUEUE_CAPACITY),
+    );
+  }
+  if let Ok(mut overflows) = QUEUE_OVERFLOWS.lock() {
+    overflows.clear();
+  }
+  if let Ok(mut counters) = COUNTERS.lock() {
+    counters.clear();
+  }
   clear_all_webview_interactions();
   if let Ok(mut store) = STORE.lock() {
     store.entries.clear();
@@ -662,6 +901,131 @@ mod tests {
     assert!((entry.last_ms - 0.75).abs() < 0.001);
     assert!((entry.avg_ms - 0.625).abs() < 0.001);
     assert!((entry.max_ms - 0.75).abs() < 0.001);
+  }
+
+  #[test]
+  #[ignore = "manual release microbenchmark: cargo test --release -p lintel-lib-iced bench_record -- --ignored --nocapture"]
+  fn bench_record_hot_path() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_enabled();
+    let iterations = 2_000_000_u64;
+    let start = Instant::now();
+    for index in 0..iterations {
+      let elapsed = Duration::from_micros(10 + (index % 100) as u64);
+      record_update("bench::update", elapsed);
+    }
+    let elapsed = start.elapsed();
+    println!(
+      "record_update hot path: {:.2} ns/op ({} iterations)",
+      elapsed.as_nanos() as f64 / iterations as f64,
+      iterations
+    );
+  }
+
+  #[test]
+  #[ignore = "manual release microbenchmark: cargo test --release -p lintel-lib-iced bench -- --ignored --nocapture"]
+  fn bench_sample_recording_and_aggregation() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_enabled();
+
+    let batches = 1000_u64;
+    let samples = batches * MAX_PENDING_SAMPLES as u64;
+    let aggregate_start = Instant::now();
+    for _ in 0..batches {
+      for _ in 0..MAX_PENDING_SAMPLES {
+        record_view("bench::view", Duration::from_micros(40));
+      }
+      let snapshot = snapshot();
+      std::hint::black_box(snapshot.entries.len());
+    }
+    let aggregate_elapsed = aggregate_start.elapsed();
+    println!(
+      "aggregate {samples} samples: {:.3} ms/batch",
+      aggregate_elapsed.as_secs_f64() * 1000.0 / batches as f64
+    );
+  }
+
+  #[test]
+  fn test_static_counters_are_bounded_and_reset() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_enabled();
+
+    increment_counter("bridge_timeout");
+    increment_counter("bridge_timeout");
+    increment_counter("bridge_denied");
+
+    let perf = snapshot();
+    assert_eq!(
+      perf
+        .counters
+        .iter()
+        .find(|(name, _)| name == "bridge_timeout")
+        .map(|(_, count)| *count),
+      Some(2)
+    );
+    assert_eq!(
+      perf
+        .counters
+        .iter()
+        .find(|(name, _)| name == "bridge_denied")
+        .map(|(_, count)| *count),
+      Some(1)
+    );
+
+    reset();
+    assert!(snapshot().counters.is_empty());
+  }
+
+  #[test]
+  fn test_snapshot_reports_min_and_bounded_percentiles() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_enabled();
+    for elapsed_ms in [1_u64, 2, 3, 4, 5] {
+      record_update("demo::app", Duration::from_millis(elapsed_ms));
+    }
+
+    let snapshot = snapshot();
+    let entry = snapshot.entries.iter().find(|entry| entry.name == "app").unwrap();
+
+    assert_eq!(entry.count, 5);
+    assert_eq!(entry.min_ms, 1.0);
+    assert!((entry.p50_ms - 4.096).abs() < 0.001);
+    assert!((entry.p95_ms - 8.192).abs() < 0.001);
+    assert!((entry.p99_ms - 8.192).abs() < 0.001);
+  }
+
+  #[test]
+  fn test_queue_metrics_track_depth_rejections_and_overflows() {
+    let _guard = TEST_LOCK.lock().unwrap();
+    reset_enabled();
+
+    set_program_command_queue_depth(3);
+    record_program_command_rejection();
+    record_queue_overflow("desktop_events", 2);
+
+    let perf = snapshot();
+    let queue = perf
+      .queues
+      .iter()
+      .find(|queue| queue.name == "program_command_pending")
+      .unwrap();
+    assert_eq!(queue.depth, 3);
+    assert_eq!(queue.capacity, 256);
+    assert_eq!(queue.rejected, 1);
+    assert_eq!(
+      perf
+        .queue_overflows
+        .iter()
+        .find(|(name, _)| name == "desktop_events")
+        .map(|(_, count)| *count),
+      Some(2)
+    );
+
+    reset();
+    let after_reset = snapshot();
+    assert_eq!(after_reset.queues[0].depth, 0);
+    assert_eq!(after_reset.queues[0].rejected, 0);
+    assert!(after_reset.queue_overflows.is_empty());
   }
 
   #[test]

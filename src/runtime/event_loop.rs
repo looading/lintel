@@ -136,6 +136,7 @@ impl AppRunner<'_> {
       events.extend(desktop.take_events(64));
       let dropped = desktop.take_event_overflow_count();
       if dropped > 0 {
+        ui_perf::record_queue_overflow("desktop_events", dropped);
         warn!(dropped, "native desktop event queue overflowed");
       }
       if let Some(receiver) = &self.desktop_hotkeys {

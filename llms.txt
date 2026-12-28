@@ -26,6 +26,8 @@
 - `lintel new` creates a portable consumer project with its own agent entry notes.
 - `lintel bundle` and `lintel run` accept explicit `--crash-uploader PATH` and `--snapshot-helper PATH` executable inputs.
 - [CLI discovery contract](docs/cli-describe.md)
+- [Observability metrics and local analysis](docs/observability.md)
+- [Local CI and GitHub Actions](docs/ci-cd.md)
 - [Windows portable bundles](docs/windows-bundles.md)
 - [Signed offline distribution](docs/windows-distribution.md)
 - [Signed updater](docs/updater.md)
