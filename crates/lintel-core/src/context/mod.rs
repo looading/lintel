@@ -7,7 +7,7 @@ use std::{
 
 #[cfg(not(target_os = "linux"))]
 use global_hotkey::GlobalHotKeyManager;
-use lintel_lib_iced::Action;
+use lintel_lib_iced::{Action, ui_perf};
 use parking_lot::Mutex;
 
 use anyhow::{Context, Result, anyhow};
@@ -330,12 +330,16 @@ impl AppContextApi for AppContext {
     if self.task_tracker.is_shutting_down() {
       return Err(anyhow!("application is shutting down"));
     }
-    self
+    let admitted = self
       .pending_main_tasks
       .fetch_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
         (pending < MAX_PENDING_MAIN_TASKS).then_some(pending + 1)
-      })
-      .map_err(|_| anyhow!("application main-thread task queue is full"))?;
+      });
+    if admitted.is_err() {
+      ui_perf::record_queue_rejection("main_task_queue");
+      return Err(anyhow!("application main-thread task queue is full"));
+    }
+    ui_perf::set_queue_depth("main_task_queue", self.pending_main_tasks.load(Ordering::Acquire));
     let permit = MainTaskPermit(self.pending_main_tasks.clone());
     self.send_user_event(LintelEvent::Task(Box::new(move || {
       let _permit = permit;
@@ -480,7 +484,8 @@ impl Drop for CleanupCompletion {
 
 impl Drop for MainTaskPermit {
   fn drop(&mut self) {
-    self.0.fetch_sub(1, Ordering::AcqRel);
+    let pending = self.0.fetch_sub(1, Ordering::AcqRel);
+    ui_perf::set_queue_depth("main_task_queue", pending.saturating_sub(1));
   }
 }
 

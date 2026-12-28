@@ -33,6 +33,14 @@ impl TaskScope {
     }
   }
 
+  fn metrics_kind(&self) -> &'static str {
+    match self {
+      Self::Application => "application",
+      Self::Window(_) => "window",
+      Self::Page { .. } => "page",
+    }
+  }
+
   fn contains(&self, other: &Self) -> bool {
     match (self, other) {
       (Self::Application, _) => true,
@@ -48,6 +56,20 @@ pub enum TaskSpawnError {
   ShuttingDown,
   #[error("application task ID space is exhausted")]
   IdExhausted,
+}
+
+/// Bounded task-lifecycle counters. Page identifiers are intentionally absent.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TaskMetricsSnapshot {
+  pub active_total: u64,
+  pub active_application: u64,
+  pub active_window: u64,
+  pub active_page: u64,
+  pub spawned: u64,
+  pub completed: u64,
+  pub cancelled: u64,
+  pub spawn_failed: u64,
+  pub cancel_requested: u64,
 }
 
 struct TaskState {
@@ -130,6 +152,14 @@ struct Registry {
   next_id: u64,
   shutting_down: bool,
   tasks: HashMap<u64, TrackedTask>,
+  spawned: u64,
+  completed: u64,
+  cancelled: u64,
+  spawn_failed: u64,
+  cancel_requested: u64,
+  active_application: u64,
+  active_window: u64,
+  active_page: u64,
 }
 
 impl Drop for Registry {
@@ -142,6 +172,7 @@ impl Drop for Registry {
 
 struct Completion {
   id: u64,
+  scope_kind: &'static str,
   state: Arc<TaskState>,
   registry: Weak<Mutex<Registry>>,
   notification: Weak<tokio::sync::Notify>,
@@ -151,7 +182,17 @@ impl Drop for Completion {
   fn drop(&mut self) {
     self.state.finished.store(true, Ordering::Release);
     if let Some(registry) = self.registry.upgrade() {
-      registry.lock().tasks.remove(&self.id);
+      let mut registry = registry.lock();
+      registry.tasks.remove(&self.id);
+      registry.completed = registry.completed.saturating_add(1);
+      if self.state.cancelled.load(Ordering::Acquire) {
+        registry.cancelled = registry.cancelled.saturating_add(1);
+      }
+      match self.scope_kind {
+        "application" => registry.active_application = registry.active_application.saturating_sub(1),
+        "window" => registry.active_window = registry.active_window.saturating_sub(1),
+        _ => registry.active_page = registry.active_page.saturating_sub(1),
+      }
     }
     if let Some(notification) = self.notification.upgrade() {
       notification.notify_waiters();
@@ -195,13 +236,19 @@ impl TaskTracker {
       cancelled: AtomicBool::new(false),
       finished: AtomicBool::new(false),
     });
+    let scope_kind = scope.metrics_kind();
     let id = {
       let mut registry = self.registry.lock();
       if registry.shutting_down {
+        registry.spawn_failed = registry.spawn_failed.saturating_add(1);
         return Err(TaskSpawnError::ShuttingDown);
       }
       let id = registry.next_id;
-      registry.next_id = id.checked_add(1).ok_or(TaskSpawnError::IdExhausted)?;
+      let Some(next_id) = id.checked_add(1) else {
+        registry.spawn_failed = registry.spawn_failed.saturating_add(1);
+        return Err(TaskSpawnError::IdExhausted);
+      };
+      registry.next_id = next_id;
       registry.tasks.insert(
         id,
         TrackedTask {
@@ -209,11 +256,18 @@ impl TaskTracker {
           state: state.clone(),
         },
       );
+      registry.spawned = registry.spawned.saturating_add(1);
+      match scope_kind {
+        "application" => registry.active_application = registry.active_application.saturating_add(1),
+        "window" => registry.active_window = registry.active_window.saturating_add(1),
+        _ => registry.active_page = registry.active_page.saturating_add(1),
+      }
       id
     };
     // 在 spawn 前创建守卫，尚未首次 poll 就被取消也能释放追踪记录。
     let completion = Completion {
       id,
+      scope_kind,
       state: state.clone(),
       registry: Arc::downgrade(&self.registry),
       notification: Arc::downgrade(&self.notification),
@@ -246,6 +300,10 @@ impl TaskTracker {
       .map(|task| task.state.clone())
       .collect();
     let count = tasks.len();
+    if count > 0 {
+      let mut registry = self.registry.lock();
+      registry.cancel_requested = registry.cancel_requested.saturating_add(count as u64);
+    }
     for task in tasks {
       task.cancel();
     }
@@ -263,6 +321,10 @@ impl TaskTracker {
       registry.tasks.values().map(|task| task.state.clone()).collect()
     };
     let count = tasks.len();
+    if count > 0 {
+      let mut registry = self.registry.lock();
+      registry.cancel_requested = registry.cancel_requested.saturating_add(count as u64);
+    }
     for task in tasks {
       task.cancel();
     }
@@ -275,6 +337,21 @@ impl TaskTracker {
 
   pub fn active_count(&self) -> usize {
     self.registry.lock().tasks.len()
+  }
+
+  pub fn metrics(&self) -> TaskMetricsSnapshot {
+    let registry = self.registry.lock();
+    TaskMetricsSnapshot {
+      active_total: registry.tasks.len() as u64,
+      active_application: registry.active_application,
+      active_window: registry.active_window,
+      active_page: registry.active_page,
+      spawned: registry.spawned,
+      completed: registry.completed,
+      cancelled: registry.cancelled,
+      spawn_failed: registry.spawn_failed,
+      cancel_requested: registry.cancel_requested,
+    }
   }
 
   /// 等待当前作用域内的 Future 被销毁；通常在 cancel_scope 之后调用。
@@ -407,6 +484,46 @@ mod tests {
       tracker.spawn(&Handle::current(), TaskScope::Application, async {}),
       Err(TaskSpawnError::ShuttingDown)
     ));
+  }
+
+  #[tokio::test]
+  async fn metrics_count_scopes_completion_cancellation_and_rejections() {
+    let tracker = TaskTracker::new();
+    let app = tracker
+      .spawn(&Handle::current(), TaskScope::Application, async {})
+      .unwrap();
+    app.join().await.unwrap();
+
+    let window = tracker
+      .spawn(&Handle::current(), TaskScope::Window(7), pending::<()>())
+      .unwrap();
+    let page = tracker
+      .spawn(&Handle::current(), TaskScope::page(7, "settings"), pending::<()>())
+      .unwrap();
+
+    let active = tracker.metrics();
+    assert_eq!(active.spawned, 3);
+    assert_eq!(active.completed, 1);
+    assert_eq!(active.active_total, 2);
+    assert_eq!(active.active_window, 1);
+    assert_eq!(active.active_page, 1);
+
+    assert_eq!(tracker.cancel_scope(&TaskScope::Window(7)), 2);
+    assert!(window.join().await.unwrap_err().is_cancelled());
+    assert!(page.join().await.unwrap_err().is_cancelled());
+
+    let cancelled = tracker.metrics();
+    assert_eq!(cancelled.completed, 3);
+    assert_eq!(cancelled.cancelled, 2);
+    assert_eq!(cancelled.cancel_requested, 2);
+    assert_eq!(cancelled.active_total, 0);
+
+    tracker.shutdown();
+    assert!(matches!(
+      tracker.spawn(&Handle::current(), TaskScope::Application, async {}),
+      Err(TaskSpawnError::ShuttingDown)
+    ));
+    assert_eq!(tracker.metrics().spawn_failed, 1);
   }
 
   #[tokio::test]

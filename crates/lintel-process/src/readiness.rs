@@ -18,8 +18,10 @@ pub(crate) fn wait(
   let deadline = deadline(&identity, timeout);
   // 先订阅，防止检查快照与开始等待之间的状态通知丢失。
   let events = host.subscribe_events();
+  let metrics_host = host.clone();
   async move {
-    wait_state(
+    let started = Instant::now();
+    let result = wait_state(
       &identity,
       previous_attempt,
       deadline?,
@@ -27,7 +29,15 @@ pub(crate) fn wait(
       || host.snapshots(),
       || host.is_stopping(),
     )
-    .await
+    .await;
+    match &result {
+      Ok(_) => metrics_host.record_ready_wait(started.elapsed()),
+      Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+        metrics_host.record_ready_timeout();
+      }
+      Err(_) => {}
+    }
+    result
   }
 }
 

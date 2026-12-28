@@ -81,6 +81,15 @@
       "status": "implemented"
     },
     {
+      "symbol": "lintel::process::ProcessHost::metrics",
+      "path": "crates/lintel-process/src/host.rs",
+      "required_features": [
+        "multiprocess"
+      ],
+      "summary": "Bounded process state and supervision counters, including restart attempts, health failures and readiness wait timing; no process identity or error text labels.",
+      "status": "implemented"
+    },
+    {
       "symbol": "lintel::process::DirectoryClient::connect_client",
       "path": "crates/lintel-process/src/directory.rs",
       "required_features": [
@@ -257,7 +266,7 @@
     },
     {
       "path": "crates/lintel-iced-widgets/",
-      "summary": "Embedded CEF WebView widget and OSR integration."
+      "summary": "Embedded CEF WebView/OSR widgets plus an Ant Design 5–styled native iced component suite (antd module: tokens, forms, overlays, navigation and native dialog windows)."
     },
     {
       "path": "crates/lintel-desktop/",

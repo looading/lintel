@@ -8,6 +8,7 @@ use lintel_core::{
   plugin::{Plugin, PluginLifecycle},
   tasks::TaskScope,
 };
+use lintel_lib_iced::ui_perf;
 use lintel_plugin_iced_api::{IcedAppPluginApi, IcedApplication, IcedPluginEvent, ProgramCommandError, ProgramId};
 use tokio::sync::mpsc::Sender;
 use tracing::info;
@@ -41,15 +42,20 @@ impl PendingCommands {
       event
     } else {
       match tx.try_send(event) {
-        Ok(()) => return Ok(false),
+        Ok(()) => {
+          ui_perf::set_program_command_queue_depth(0);
+          return Ok(false);
+        }
         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return Err(ProgramCommandError::RendererStopped),
         Err(tokio::sync::mpsc::error::TrySendError::Full(event)) => event,
       }
     };
     if self.queue.len() >= 256 {
+      ui_perf::record_program_command_rejection();
       return Err(ProgramCommandError::QueueFull);
     }
     self.queue.push_back(event);
+    ui_perf::set_program_command_queue_depth(self.queue.len());
     let start = !self.draining;
     self.draining = true;
     Ok(start)
@@ -113,6 +119,7 @@ impl IcedAppPlugin {
       );
       pending.queue.clear();
       pending.draining = false;
+      ui_perf::set_program_command_queue_depth(0);
       return Err(ProgramCommandError::ApplicationStopping);
     }
     Ok(())
@@ -124,8 +131,12 @@ async fn drain_pending(tx: Sender<IcedPluginEvent>, pending: Arc<Mutex<PendingCo
     let next = {
       let mut pending = pending.lock().unwrap();
       match pending.queue.pop_front() {
-        Some(next) => next,
+        Some(next) => {
+          ui_perf::set_program_command_queue_depth(pending.queue.len());
+          next
+        }
         None => {
+          ui_perf::set_program_command_queue_depth(0);
           pending.draining = false;
           return;
         }
@@ -139,6 +150,7 @@ async fn drain_pending(tx: Sender<IcedPluginEvent>, pending: Arc<Mutex<PendingCo
       );
       pending.queue.clear();
       pending.draining = false;
+      ui_perf::set_program_command_queue_depth(0);
       return;
     }
   }

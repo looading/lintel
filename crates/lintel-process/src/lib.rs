@@ -14,7 +14,7 @@ mod worker_crash;
 
 pub use calls::{ConnectedService, ServiceCall, ServiceClient};
 pub use directory::{DirectoryClient, DirectoryRequest};
-pub use host::{HostConfig, MAX_PROCESS_SPECS, ProcessHost};
+pub use host::{HostConfig, MAX_PROCESS_SPECS, ProcessHost, ProcessMetricsSnapshot};
 pub use library::{TrustedRuntimeLibrary, service_executable};
 pub use worker::ProcessWorker;
 #[cfg(feature = "crash-reporting")]

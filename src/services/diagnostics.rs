@@ -14,7 +14,7 @@ use lintel_core::{
   context::AppContext,
   event_loop::event::LintelEvent,
   plugin::{Plugin, PluginLifecycle},
-  tasks::TaskScope,
+  tasks::{TaskScope, TaskTracker},
 };
 use serde_json::{Map, Value, json};
 use tracing::{
@@ -69,6 +69,7 @@ pub struct Diagnostics {
   log: Mutex<LogFile>,
   started: Instant,
   active: AtomicBool,
+  task_tracker: Option<TaskTracker>,
 }
 
 impl Diagnostics {
@@ -101,6 +102,7 @@ impl Diagnostics {
       log: Mutex::new(LogFile { file, size }),
       started: Instant::now(),
       active: AtomicBool::new(true),
+      task_tracker: None,
     })
   }
 
@@ -255,17 +257,55 @@ impl Diagnostics {
         .map(|entry| {
           json!({
             "kind": entry.kind, "name": entry.name, "browser_id": entry.browser_id,
-            "count": entry.count, "average_ms": entry.avg_ms, "max_ms": entry.max_ms,
-            "slow_count": entry.slow_count,
+            "count": entry.count, "last_ms": entry.last_ms, "min_ms": entry.min_ms,
+            "average_ms": entry.avg_ms, "p50_ms": entry.p50_ms, "p95_ms": entry.p95_ms,
+            "p99_ms": entry.p99_ms, "max_ms": entry.max_ms, "slow_count": entry.slow_count,
           })
         })
         .collect();
+      let queues: Vec<_> = snapshot
+        .queues
+        .iter()
+        .map(|queue| {
+          json!({
+            "name": queue.name, "depth": queue.depth, "capacity": queue.capacity,
+            "rejected": queue.rejected,
+          })
+        })
+        .collect();
+      let queue_overflows: serde_json::Map<String, Value> = snapshot
+        .queue_overflows
+        .into_iter()
+        .map(|(name, count)| (name, json!(count)))
+        .collect();
+      let counters: serde_json::Map<String, Value> = snapshot
+        .counters
+        .into_iter()
+        .map(|(name, count)| (name, json!(count)))
+        .collect();
+      let tasks = self.task_tracker.as_ref().map(|tracker| {
+        let metrics = tracker.metrics();
+        json!({
+          "active_total": metrics.active_total,
+          "active_application": metrics.active_application,
+          "active_window": metrics.active_window,
+          "active_page": metrics.active_page,
+          "spawned": metrics.spawned,
+          "completed": metrics.completed,
+          "cancelled": metrics.cancelled,
+          "spawn_failed": metrics.spawn_failed,
+          "cancel_requested": metrics.cancel_requested,
+        })
+      });
       fs::write(
         destination.join("manifest.json"),
         serde_json::to_vec_pretty(&json!({
+          "observability_schema_version": 1,
           "lintel_version": env!("CARGO_PKG_VERSION"), "os": std::env::consts::OS,
           "architecture": std::env::consts::ARCH, "uptime_ms": self.started.elapsed().as_millis(),
           "performance_enabled": snapshot.enabled, "dropped_samples": snapshot.dropped_samples,
+          "queues": queues, "queue_overflows": queue_overflows,
+          "counters": counters, "tasks": tasks,
           "entries": entries,
         }))?,
       )?;
@@ -358,10 +398,12 @@ impl Plugin for DiagnosticPlugin {
 
 impl PluginLifecycle for DiagnosticPlugin {
   fn on_start(&self, context: &AppContext) -> Result<()> {
-    let diagnostic = Arc::new(Diagnostics::new(
+    let mut diagnostic = Diagnostics::new(
       self.config.clone(),
       &context.app_info.project_dir.data_local_dir().join("diagnostics"),
-    )?);
+    )?;
+    diagnostic.task_tracker = Some(context.task_tracker().clone());
+    let diagnostic = Arc::new(diagnostic);
     if self.config.install_tracing {
       let layer = diagnostic
         .layer()
@@ -445,6 +487,18 @@ mod tests {
     let export = directory.path().join("export");
     diagnostics.export(&export).unwrap();
     assert!(export.join("manifest.json").is_file());
+    let manifest: Value = serde_json::from_str(&fs::read_to_string(export.join("manifest.json")).unwrap()).unwrap();
+    let queue_names = manifest["queues"]
+      .as_array()
+      .unwrap()
+      .iter()
+      .map(|queue| queue["name"].as_str().unwrap())
+      .collect::<Vec<_>>();
+    assert!(queue_names.contains(&"program_command_pending"));
+    assert!(queue_names.contains(&"main_task_queue"));
+    assert!(manifest["queue_overflows"].is_object());
+    assert!(manifest["counters"].is_object());
+    assert!(manifest["tasks"].is_null());
     assert!(export.join("lintel.1.jsonl").is_file());
     for index in 0..2 {
       let content = fs::read_to_string(export.join(format!("lintel.{index}.jsonl"))).unwrap();
