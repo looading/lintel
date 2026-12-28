@@ -48,7 +48,7 @@ scripts/ci-local.sh process
 `.github/workflows/ci.yml` 包含两类任务：
 
 1. **Fast gate（Ubuntu）**：格式、文档、指标分析器、JS bridge、发布脚本自测、依赖边界，以及第一方 workspace 成员和根包 agent/services 测试。`services` 测试同时编译 `performance_smoke` 示例；真实窗口仍由 `perf-smoke` 单独运行。
-2. **Regression matrix（Ubuntu/macOS/Windows）**：顺序运行根包测试、平台特性和独立 workspace 测试。
+2. **Regression matrix（Ubuntu/macOS/Windows）**：顺序运行根包测试、平台特性和独立 workspace 测试。macOS 使用 `macos-26` 的 Apple Silicon runner，并运行 CEF 桥接契约测试。
 
 缓存使用 `Swatinem/rust-cache`，分别覆盖根目录和所有独立 workspace 的 target 目录。缓存 key 包含固定工具链日期。快检失败时可从 `lintel-quick-failure-artifacts` 下载 `ci-quick.log`；矩阵日志见各作业的测试步骤。
 
