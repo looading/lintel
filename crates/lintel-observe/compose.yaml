@@ -1,0 +1,38 @@
+services:
+  observe:
+    build: .
+    restart: unless-stopped
+    environment:
+      OBS_ADMIN_TOKEN: ${OBS_ADMIN_TOKEN:?set a separate admin token}
+      OBS_INGEST_TOKEN: ${OBS_INGEST_TOKEN:?set an upload token}
+      OBS_MINIDUMP_KEYS: ${OBS_MINIDUMP_KEYS:-}
+      OBS_BURST_COUNT: ${OBS_BURST_COUNT:-5}
+      OBS_SESSION_RATE_PCT: ${OBS_SESSION_RATE_PCT:-2}
+      OBS_MIN_SESSIONS: ${OBS_MIN_SESSIONS:-100}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-https://api.openai.com/v1}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+    volumes: ["observe-data:/data"]
+    read_only: true
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=1g"]
+    mem_limit: 3g
+    pids_limit: 128
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD","lintel-observe","healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+  edge:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on: [observe]
+    environment:
+      OBS_DOMAIN: ${OBS_DOMAIN:?set public DNS hostname}
+    ports: ["80:80","443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro","caddy-data:/data","caddy-config:/config"]
+volumes:
+  observe-data:
+  caddy-data:
+  caddy-config:

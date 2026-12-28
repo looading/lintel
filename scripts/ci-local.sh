@@ -229,6 +229,14 @@ test_cef_bridge() {
 }
 
 test_independent() {
+  case "$(uname -s)" in
+    Darwin*|Linux*)
+      # 显式目标使桌面 workspace 的目标端编译参数不影响宿主 proc-macro。
+      local host
+      host=$(rustc -vV | sed -n 's/^host: //p')
+      run_cargo "lintel-observe server and protocol tests" test --locked --manifest-path crates/lintel-observe/Cargo.toml --all-targets --target "$host"
+      ;;
+  esac
   test_build
   test_cli
   test_crash

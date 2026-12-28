@@ -1,0 +1,14 @@
+[package]
+name = "observe-snapshot-fixture"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+minidump-writer = "=0.13.0"
+
+[profile.dev]
+debug = 2
+split-debuginfo = "packed"

@@ -56,6 +56,7 @@ jobs:
             crates/lintel-cli
             crates/lintel-crash
             crates/lintel-crash-reports
+            crates/lintel-observe
             crates/lintel-desktop
             crates/lintel-desktop/native-platform
             crates/lintel-process
@@ -131,6 +132,7 @@ jobs:
             crates/lintel-cli
             crates/lintel-crash
             crates/lintel-crash-reports
+            crates/lintel-observe
             crates/lintel-desktop
             crates/lintel-desktop/native-platform
             crates/lintel-process

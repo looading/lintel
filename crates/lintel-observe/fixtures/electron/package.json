@@ -1,0 +1,7 @@
+{
+  "name": "observe-electron-probe",
+  "productName": "Observe Electron Probe",
+  "version": "1.4.2",
+  "private": true,
+  "main": "main.cjs"
+}

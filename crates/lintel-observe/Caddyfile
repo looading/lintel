@@ -1,0 +1,11 @@
+{$OBS_DOMAIN} {
+    header Strict-Transport-Security "max-age=31536000"
+    @crash path /v1/crashes /v1/minidumps/*
+    request_body @crash {
+        max_size 65MiB
+    }
+    request_body {
+        max_size 257MiB
+    }
+    reverse_proxy observe:8787
+}
