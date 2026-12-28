@@ -150,6 +150,17 @@ impl Diagnostics {
     DiagnosticLayer(Arc::clone(self))
   }
 
+  pub(crate) fn install_panic_hook(self: &Arc<Self>) {
+    let previous = std::panic::take_hook();
+    let capture = Arc::downgrade(self);
+    std::panic::set_hook(Box::new(move |panic| {
+      if let Some(diagnostic) = capture.upgrade() {
+        let _ = diagnostic.record("rust_panic", json!({ "panic": panic.to_string() }));
+      }
+      previous(panic);
+    }));
+  }
+
   fn export_crashes(&self, crash_root: &Path, destination: &Path) -> Result<()> {
     let access = super::FileAccess::read_only(crash_root, self.config.max_crash_bytes)?;
     let mut copied = 0_u64;
@@ -370,12 +381,7 @@ impl PluginLifecycle for DiagnosticPlugin {
         .context("logging is already installed; configure diagnostics with install_tracing=false and attach its layer to your subscriber")?;
     }
     if self.config.capture_panics {
-      let previous = std::panic::take_hook();
-      let capture = Arc::clone(&diagnostic);
-      std::panic::set_hook(Box::new(move |panic| {
-        let _ = capture.record("rust_panic", json!({ "panic": panic.to_string() }));
-        previous(panic);
-      }));
+      diagnostic.install_panic_hook();
     }
     diagnostic.record("application_start", json!({ "application_id": context.app_info.project_dir.config_dir().file_name().map(|name| name.to_string_lossy()) }))?;
     lintel_lib_iced::ui_perf::set_enabled(true);

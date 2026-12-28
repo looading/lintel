@@ -10,6 +10,11 @@ include = ["Cargo.toml", "README.md", "LICENSE", "src/**", "tests/**"]
 
 [workspace]
 
+[profile.release]
+debug = 2
+split-debuginfo = "packed"
+strip = "none"
+
 [lints.rust]
 unsafe_code = "forbid"
 

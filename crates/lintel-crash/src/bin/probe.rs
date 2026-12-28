@@ -26,7 +26,7 @@ fn main() -> anyhow::Result<()> {
   anyhow::ensure!(
     matches!(
       mode,
-      "--abort" | "--abort-sidecar-failure" | "--clean" | "--snapshots-abort"
+      "--abort" | "--abort-sidecar-failure" | "--clean" | "--snapshots-abort" | "--panic-abort"
     ),
     "probe mode must be explicit"
   );
@@ -39,6 +39,12 @@ fn main() -> anyhow::Result<()> {
   );
   println!("report={} helper={}", guard.directory().display(), guard.helper_pid());
   std::io::stdout().flush()?;
+  if mode == "--panic-abort" {
+    let mut config = lintel_crash::PanicConfig::new(PathBuf::from(&args[0]).join("panics"), "lintel.probe", "1.0");
+    config.action = lintel_crash::PanicAction::Abort;
+    let _hook = lintel_crash::PanicReporter::start(config)?;
+    panic!("isolated panic fixture");
+  }
   #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
   if mode == "--snapshots-abort" {
     let helper = args.get(3).ok_or_else(|| anyhow::anyhow!("snapshot helper required"))?;

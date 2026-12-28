@@ -13,6 +13,11 @@ autotests = false
 
 [workspace]
 
+[profile.release]
+debug = 2
+split-debuginfo = "packed"
+strip = "none"
+
 [lints.rust]
 unsafe_code = "warn"
 

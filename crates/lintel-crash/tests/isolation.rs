@@ -116,6 +116,27 @@ fn isolated_abort_produces_a_structurally_valid_native_exception_dump() {
   }
 }
 
+#[test]
+fn explicit_panic_abort_writes_text_and_a_native_exception_dump() {
+  let root = tempfile::tempdir().unwrap();
+  let (status, output) = run_probe(
+    root.path(),
+    Path::new(env!("CARGO_BIN_EXE_lintel-crash-helper")),
+    "--panic-abort",
+  );
+  assert!(!status.success(), "{output}");
+  let report = reports(root.path())
+    .into_iter()
+    .find(|p| p.join("completed").is_file())
+    .expect(&output);
+  assert!(stream_types(&fs::read(report.join("report.dmp")).unwrap()).contains(&6));
+  let paths: Vec<_> = fs::read_dir(root.path().join("panics")).unwrap().collect();
+  assert_eq!(paths.len(), 1);
+  let text: serde_json::Value = serde_json::from_slice(&fs::read(paths[0].as_ref().unwrap().path()).unwrap()).unwrap();
+  assert_eq!(text["message"], "isolated panic fixture");
+  assert!(text["location"]["line"].is_u64());
+}
+
 fn stream_types(bytes: &[u8]) -> Vec<u32> {
   assert!(bytes.len() > 4096, "dump is too short to include native context");
   assert_eq!(&bytes[..4], b"MDMP");

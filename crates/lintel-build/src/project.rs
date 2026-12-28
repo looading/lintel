@@ -384,7 +384,11 @@ mod macos {
          {service_targets}{build_dependencies}[workspace]\n{workspace_exclude}"
       )
     };
-    fs::write(project.join("Cargo.toml"), manifest)?;
+    // profile 只由应用工作区根清单控制，依赖库的设置不会继承。
+    fs::write(
+      project.join("Cargo.toml"),
+      format!("{manifest}\n[profile.release]\ndebug = 2\nsplit-debuginfo = \"packed\"\nstrip = \"none\"\n"),
+    )?;
     fs::write(
       project.join(".cargo/config.toml"),
       format!("include = [{config}]\n\n[net]\ngit-fetch-with-cli = true\n"),

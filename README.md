@@ -165,6 +165,8 @@ lintel run --cef-path /trusted/cef143 --mojo-runtime /trusted/mojo/libmojo_rs_na
 
 ## 崩溃报告插件
 
+宿主可选择上报可恢复 panic、WebView 全局错误和会话启动/退出。现有接收端仍可只接收 minidump。配置示例、会话崩溃率口径、接收端适配及 release 符号归档见[崩溃可观测接入](docs/crash-observability.md)。
+
 需要查询报告、抓取当前应用的非致命快照或提交上传时，启用 `crash-reports`，在应用 builder 上调用 `.crash_reports(config)`。配置类型 `CrashReportsConfig` 和服务 `CrashReports` 都位于 `lintel::crash_reports`。应用从 `AppContext` 取得服务，在异步任务中按报告 ID 查询状态或提交上传。报告可以来自原生宿主、CEF 或应用指定的 Mojo worker 目录。见 [接入与平台范围](docs/capabilities.md#崩溃报告插件) 和 [crash_reports.rs](examples/crash_reports.rs)。
 
 致命捕获在启动时配置。默认上传策略是 `ManualOnly`，配置 HTTPS 接收端后才可提交。从当前源码构建 CLI 后，可在 `lintel bundle` 或 `lintel run` 中用 `--crash-uploader PATH` 指定上传进程，用 `--snapshot-helper PATH` 指定一次性快照助手。原生与 CEF 的致命捕获使用各自的打包选项。

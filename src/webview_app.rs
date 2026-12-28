@@ -118,10 +118,7 @@ impl RemoteWebPage {
   }
 
   /// Adds multiple document-start scripts in order.
-  pub fn document_start_scripts(
-    mut self,
-    scripts: impl IntoIterator<Item = impl Into<DocumentStartScript>>,
-  ) -> Self {
+  pub fn document_start_scripts(mut self, scripts: impl IntoIterator<Item = impl Into<DocumentStartScript>>) -> Self {
     self.document_start_scripts.extend(scripts.into_iter().map(Into::into));
     self
   }
@@ -492,9 +489,31 @@ impl WebviewApplication {
     #[cfg(feature = "crash-reporting")]
     let _crash_reporter = self.crash.take().map(lintel_crash::CrashReporter::start).transpose()?;
     #[cfg(feature = "crash-reports")]
-    if let Some(config) = self.reports.take() {
-      self.plugins.insert(0, crate::crash_reports::install(config, false)?);
-    }
+    let capture_js = self.reports.as_ref().is_some_and(|cfg| cfg.capture_javascript);
+    #[cfg(not(feature = "crash-reports"))]
+    let capture_js = false;
+    #[cfg(feature = "crash-reports")]
+    let mut report_run = if let Some(config) = self.reports.take() {
+      let (plugin, run) =
+        crate::crash_reports::install(config, false, _crash_reporter.as_ref().map(|r| r.directory()))?;
+      self.plugins.insert(0, plugin);
+      if capture_js {
+        // 框架保留命令在业务命令校验后装配，仍走相同的来源、代次和 capability 检查。
+        self.commands.add_async_with_context(
+          "__lintel.js_error",
+          |context, error: crate::crash_reports::JavascriptError| async move {
+            context
+              .require_service::<crate::crash_reports::CrashReports>()?
+              .javascript_error(error)
+              .await?;
+            Ok(())
+          },
+        );
+      }
+      Some(run)
+    } else {
+      None
+    };
     let commands = Arc::new(self.commands);
     let relaunch = crate::runtime::DeferredRelaunch::default();
     let deferred_relaunch = relaunch.clone();
@@ -510,7 +529,7 @@ impl WebviewApplication {
         std::fs::create_dir_all(&directory).context("cannot create the local WebView directory")?;
         let path = directory.join("index.html");
         std::fs::write(&path, page.html).context("cannot write the embedded WebView page")?;
-        std::fs::write(directory.join("lintel.js"), include_str!("webview_bridge.js"))
+        std::fs::write(directory.join("lintel.js"), bridge_script(capture_js))
           .context("cannot write the WebView bridge script")?;
         let url =
           Url::from_file_path(&path).map_err(|()| anyhow::anyhow!("cannot convert the WebView page to a file URL"))?;
@@ -524,7 +543,7 @@ impl WebviewApplication {
             resources: Arc::downgrade(&resources),
             partition_key: None,
             persist_session_cookies: false,
-            document_start_scripts: Vec::new(),
+            document_start_scripts: document_start_scripts_with_bridge(&[], capture_js),
           },
         );
       }
@@ -544,7 +563,7 @@ impl WebviewApplication {
             resources: Arc::downgrade(&resources),
             partition_key: remote.partition.clone(),
             persist_session_cookies: remote.persist_session_cookies,
-            document_start_scripts: remote.document_start_scripts.clone(),
+            document_start_scripts: document_start_scripts_with_bridge(&remote.document_start_scripts, capture_js),
           },
         );
       }
@@ -637,6 +656,10 @@ impl WebviewApplication {
     #[cfg(feature = "desktop")]
     drop(_primary_until_cef_shutdown);
     relaunch.run()?;
+    #[cfg(feature = "crash-reports")]
+    if let Some(run) = &mut report_run {
+      run.clean();
+    }
     Ok(())
   }
 }
@@ -1098,9 +1121,16 @@ enum BrowserState {
 ///
 /// The bridge is idempotent, so local pages that also load `lintel.js` via a
 /// `<script>` tag do not double-install it.
-fn document_start_scripts_with_bridge(user: &[DocumentStartScript]) -> Vec<DocumentStartScript> {
+fn bridge_script(capture: bool) -> String {
+  include_str!("webview_bridge.js").replace(
+    "/* lintel:enable-error-bridge */",
+    if capture { "installErrorBridge();" } else { "" },
+  )
+}
+
+fn document_start_scripts_with_bridge(user: &[DocumentStartScript], capture: bool) -> Vec<DocumentStartScript> {
   let mut scripts = Vec::with_capacity(user.len() + 1);
-  scripts.push(DocumentStartScript::Source(include_str!("webview_bridge.js").to_owned()));
+  scripts.push(DocumentStartScript::Source(bridge_script(capture)));
   scripts.extend(user.iter().cloned());
   scripts
 }
@@ -1354,7 +1384,7 @@ impl IcedApplication for WebviewWindow {
             partition_key: self.partition_key.clone(),
             lifecycle: Some(self.policy.clone()),
             // Framework bridge first, then the caller's scripts; merged by widgets.
-            document_start_scripts: document_start_scripts_with_bridge(&self.document_start_scripts),
+            document_start_scripts: self.document_start_scripts.clone(),
             ..Default::default()
           },
         })
@@ -1466,6 +1496,55 @@ impl IcedApplication for WebviewWindow {
 
 #[cfg(test)]
 mod tests {
+  #[test]
+  fn global_errors_only_use_the_enabled_bridge_and_do_not_report_bridge_failures() {
+    use std::{
+      io::Write,
+      process::{Command, Stdio},
+    };
+    for enabled in [false, true] {
+      let program = r#"
+const assert=require('node:assert/strict'),vm=require('node:vm');
+const src=require('node:fs').readFileSync(0,'utf8');
+const handlers={}, calls=[], enabled=process.argv[1]==='yes';
+const w={onerror:()=>42,addEventListener(n,f){assert.ok(!handlers[n]);handlers[n]=f},
+  __rsAPI__(cmd,raw,ok,fail){calls.push([cmd,JSON.parse(raw).input]);fail('LINTEL_DENIED')}};
+const ctx={window:w,setTimeout,clearTimeout,Error};
+vm.runInNewContext(src,ctx);vm.runInNewContext(src,ctx);
+assert.equal(w.onerror(),42);assert.equal(Boolean(handlers.error),enabled);
+assert.equal(Boolean(handlers.unhandledrejection),enabled);
+if(enabled){
+  handlers.error({message:'render failed',filename:'https://unused.invalid/?private',lineno:12,colno:4});
+  handlers.unhandledrejection({reason:new Error('fetch failed')});
+  handlers.unhandledrejection({reason:{private:'private',toString(){throw Error()}}});
+  for(let i=0;i<60;i++) handlers.error({message:'repeat'});
+  assert.equal(calls.length,30);assert.ok(calls.every(x=>x[0]==='__lintel.js_error'));
+  assert.deepEqual(calls[0][1],{kind:'error',message:'render failed',line:12,column:4});
+  assert.equal(calls[1][1].kind,'unhandled_rejection');assert.equal(calls[1][1].message,'fetch failed');
+  assert.ok(!JSON.stringify(calls).includes('private'));
+}
+"#;
+      let mut child = Command::new("node")
+        .args([
+          "--unhandled-rejections=strict",
+          "-e",
+          program,
+          if enabled { "yes" } else { "no" },
+        ])
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+      child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(super::bridge_script(enabled).as_bytes())
+        .unwrap();
+      let out = child.wait_with_output().unwrap();
+      assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+  }
   use super::*;
 
   #[test]

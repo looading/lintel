@@ -30,6 +30,8 @@ pub(crate) struct UploadMetadata {
   pub source_id: String,
   pub source: ReportSource,
   pub kind: ReportKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub session_id: Option<crate::SessionId>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub captured_at_unix_ms: Option<u64>,
   #[serde(skip_serializing_if = "Option::is_none")]
@@ -180,6 +182,7 @@ fn read_native(
         source_id: source.id.clone(),
         source: report_source,
         kind: ReportKind::Fatal,
+        session_id: None,
         captured_at_unix_ms: captured_at,
         application_version: valid_text(&metadata.version, 128).then_some(metadata.version),
         platform: Some(metadata.os),
@@ -225,6 +228,7 @@ fn read_cef(
         source_id: source.id.clone(),
         source: ReportSource::Cef,
         kind: ReportKind::Fatal,
+        session_id: None,
         captured_at_unix_ms: captured_at,
         application_version: None,
         platform: platform.map(|_| "macos".to_owned()),
@@ -272,6 +276,7 @@ pub(crate) fn snapshot(
         source_id: SNAPSHOT_SOURCE_ID.to_owned(),
         source: ReportSource::Native,
         kind: ReportKind::ManualSnapshot,
+        session_id: None,
         captured_at_unix_ms: Some(time),
         application_version: Some(version.to_owned()),
         platform: Some(std::env::consts::OS.to_owned()),
