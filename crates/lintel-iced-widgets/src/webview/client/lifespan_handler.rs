@@ -122,7 +122,15 @@ impl ImplLifeSpanHandler for LifeSpanHandlerBuilder {
       return;
     };
     if let Some(host) = browser.host() {
-      host.set_focus(false as _);
+      if host.is_window_rendering_disabled() == 1 {
+        host.set_focus(0);
+      } else {
+        #[cfg(target_os = "macos")]
+        tracing::info!(
+          native_handle = !host.window_handle().is_null(),
+          "windowed CEF browser created"
+        );
+      }
     }
 
     let browser_id = browser.identifier().into();

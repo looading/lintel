@@ -589,6 +589,7 @@ pub(crate) struct IcyClientState {
 }
 
 pub(crate) struct IcyClientConfig {
+  pub native_full_page: bool,
   pub launch_id: LaunchId,
   pub device_scale_factor: f32,
   pub view_rect: cef::Rect,
@@ -605,6 +606,7 @@ pub(crate) struct IcyClientConfig {
 impl IcyClient {
   pub fn new(config: IcyClientConfig) -> (Self, IcyClientHandlers) {
     let IcyClientConfig {
+      native_full_page,
       launch_id,
       device_scale_factor,
       view_rect,
@@ -621,16 +623,48 @@ impl IcyClient {
     let (download_handler, download_rx) = IcyDownloadHandler::new(partition_key.clone());
 
     let (process_message_tx, process_message_rx) = unbounded_channel();
-    let (render_handler, _, drag_rx, ime_composition_rx) = IcyRenderHandler::new(
+    let (request_handler, request_rx) = IcyRequestHandler::new(lifecycle.clone(), partition_key.clone());
+    let (display_handler, display_rx) = IcyDisplayHandler::new();
+    if native_full_page {
+      return (
+        Self {
+          state: None,
+          lifecycle,
+          subscribers: ClientEventSubscriber {
+            lifespan_rx,
+            load_rx,
+            process_message_rx,
+            display_rx: Some(display_rx),
+            request_rx,
+            download_rx,
+            context_menu_rx: unbounded_channel().1,
+            drag_rx: tokio::sync::mpsc::channel(1).1,
+            ime_composition_rx: tokio::sync::mpsc::channel(1).1,
+          },
+        },
+        IcyClientHandlers {
+          load_handler,
+          request_handler,
+          lifespan_handler,
+          process_message_tx,
+          render_handler: None,
+          context_menu_handler: None,
+          keyboard_handler: None,
+          display_handler: Some(display_handler),
+          download_handler: Some(download_handler),
+          permission_handler: Some(IcyPermissionHandler::new()),
+          jsdialog_handler: Some(IcyJsdialogHandler::new()),
+        },
+      );
+    }
+    let (render_handler, render_state, drag_rx, ime_composition_rx) = IcyRenderHandler::new(
       device_scale_factor,
-      view_rect.clone(),
-      screen.clone(),
-      hw_view.clone(),
-      popup_view.clone(),
+      view_rect,
+      screen,
+      hw_view,
+      popup_view,
       native_window,
     );
-
-    let (request_handler, request_rx) = IcyRequestHandler::new(lifecycle.clone(), partition_key.clone());
     if as_js_runner {
       return (
         Self {
@@ -665,16 +699,7 @@ impl IcyClient {
     }
 
     let (context_menu_handler, context_menu_rx) = IcyContextMenuHandler::new();
-    let (display_handler, display_rx) = IcyDisplayHandler::new();
     let keyboard_handler = IcyKeyboardHandler::new();
-    let (render_handler, render_state, drag_rx, ime_composition_rx) = IcyRenderHandler::new(
-      device_scale_factor,
-      view_rect,
-      screen,
-      hw_view,
-      popup_view,
-      native_window,
-    );
     let state = IcyClientState { render: render_state };
     let subscribers = ClientEventSubscriber {
       lifespan_rx,
@@ -801,9 +826,12 @@ impl ClientBuilder {
     let download_handler = download_handler.map(DownloadHandlerBuilder::build);
     let permission_handler = permission_handler.map(PermissionHandlerBuilder::build);
     let jsdialog_handler = jsdialog_handler.map(JsdialogHandlerBuilder::build);
-    let drag_handler = Some(drag_handler::IcyDragHandlerBuilder::build(
-      drag_handler::IcyDragHandler {},
-    ));
+    let drag_handler = render_handler
+      .is_some()
+      .then(|| drag_handler::IcyDragHandlerBuilder::build(drag_handler::IcyDragHandler {}));
+    let focus_handler = render_handler
+      .is_some()
+      .then(|| FocusHandlerBuilder::build(IcyFocusHandler::new()));
     Client::new(Self {
       object: null_mut(),
       load_handler,
@@ -813,7 +841,7 @@ impl ClientBuilder {
       render_handler,
       context_menu_handler,
       keyboard_handler,
-      focus_handler: FocusHandlerBuilder::build(IcyFocusHandler::new()).into(),
+      focus_handler,
       permission_handler,
       jsdialog_handler,
       process_message_tx,

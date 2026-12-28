@@ -116,6 +116,10 @@ path = "examples/webview.rs"
 required-features = ["public-cef"]
 
 [[example]]
+name = "native_full_page"
+required-features = ["public-cef"]
+
+[[example]]
 name = "webview_windows"
 path = "examples/webview_windows.rs"
 required-features = ["public-cef"]
