@@ -1,6 +1,17 @@
 use super::*;
 use crate::windows::tests::pe;
 
+#[test]
+fn canonical_directory_and_file_are_checked_from_the_volume_root() {
+  let temp = tempfile::tempdir().unwrap();
+  let directory = temp.path().canonicalize().unwrap();
+  let file = directory.join("input.txt");
+  fs::write(&file, b"input").unwrap();
+  assert_eq!(checked_path(&directory, true).unwrap(), directory);
+  assert_eq!(checked_path(&file, false).unwrap(), file);
+  assert!(checked_path(&file, true).is_err());
+}
+
 struct Fixture {
   _temporary: tempfile::TempDir,
   root: PathBuf,

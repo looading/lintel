@@ -20,6 +20,13 @@
       ]
     },
     {
+      "owner": "rust-test-location",
+      "pattern": [
+        { "regexp": "^thread '[^']+'(?: \\(\\d+\\))? panicked at (.+):(\\d+):(\\d+):$", "file": 1, "line": 2, "column": 3 },
+        { "regexp": "^called `Result::unwrap\\(\\)` on an `Err` value: (.+)$", "message": 1 }
+      ]
+    },
+    {
       "owner": "rust-test",
       "pattern": [
         { "regexp": "^test (\\S+ \\.\\.\\. FAILED)$", "message": 1 }
