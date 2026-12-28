@@ -121,32 +121,10 @@ pub trait IcedApplication: Send + Sync + 'static {
 
 #[inline]
 pub fn bold_font() -> iced::Font {
-  #[cfg(target_os = "macos")]
-  return iced::Font {
-    family: iced::font::Family::Name("PingFang SC"),
+  iced::Font {
     weight: iced::font::Weight::Bold,
-    ..Default::default()
-  };
-
-  #[cfg(target_os = "windows")]
-  {
-    #[cfg(not(target_vendor = "win7"))]
-    let font_family = "Microsoft YaHei UI";
-    #[cfg(target_vendor = "win7")]
-    let font_family = "Microsoft YaHei";
-
-    return iced::Font {
-      family: iced::font::Family::Name(font_family),
-      weight: iced::font::Weight::Bold,
-      ..Default::default()
-    };
+    ..normal_font()
   }
-
-  #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-  return iced::Font {
-    weight: iced::font::Weight::Semibold,
-    ..iced::Font::DEFAULT
-  };
 }
 
 #[inline]
@@ -242,10 +220,10 @@ mod tests {
     let bold = bold_font();
 
     assert_eq!(bold.weight, iced::font::Weight::Bold);
+    assert_eq!(bold.family, normal.family);
     #[cfg(target_os = "macos")]
     {
       assert!(matches!(normal.family, iced::font::Family::Name("PingFang SC")));
-      assert!(matches!(bold.family, iced::font::Family::Name("PingFang SC")));
     }
     #[cfg(target_os = "windows")]
     {
