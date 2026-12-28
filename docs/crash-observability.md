@@ -39,15 +39,7 @@ WebView 在文档开始时注册 `error`、`unhandledrejection` 监听，不覆�
 
 两条路径共用 `Idempotency-Key = hex(SHA256(UTF8(application_id) + NUL + UTF8(report_id)))`、凭据、独立 uploader、持久队列、撤销授权及重试。接收端持久化后返回 2xx 和 `{"schema_version":1,"report_id":"原UUID","receipt_id":"稳定回执"}`；同 ID 内容变化返回 409。原接收端可以继续只收 minidump：不调用 `with_structured_events()` 即可。旧版 Automatic 策略不会自动上传新增的文本事件。支持受限的 `with_header("X-Tenant-Id", value, generation)?`、`X-Api-Key`、`X-Lintel-*`；凭据轮换时递增 generation，不允许覆盖 Content-Type、Authorization、Host 或幂等键。
 
-如果接收端是 Flask 版 lintel-observe，在现有 `create_app(cfg)` **之后、开始服务之前**注册[适配器](../examples/lintel_observe_receiver.py)：
-
-```python
-from observatory.store import db
-from lintel_observe_receiver import install
-install(app, lambda: db(cfg, True))
-```
-
-它沿用原路由的鉴权；minidump 继续进入原平台处理器，文本进入 `lintel_text_reports`，会话进入 `lintel_host_sessions`。部署方应给这两张表设置对应的访问权限和留存期。可在平台的 Python 环境执行 `python examples/check_observe_receiver.py /path/to/lintel-observe` 验证。需要写入已有仪表盘时，由**服务端**按日汇总后提交其管理接口；不要把管理令牌放入桌面应用，也不要用单台设备的计数覆盖全量。聚合示例：
+同仓的 [Rust 服务端 lintel-observe](../crates/lintel-observe/README.md) 直接实现上述两条路径，无需安装额外适配器。原始报告进入解析队列；结构化事件和宿主会话沿用 `lintel_text_reports` 与 `lintel_host_sessions`。看板按 UTC 启动日读取会话；若业务已提交同应用、同日的完整会话计数，则优先使用业务计数，避免双算。不要把管理令牌放入桌面应用。宿主会话的聚合示例：
 
 ```sql
 SELECT app, date(started / 1000, 'unixepoch') AS day,

@@ -291,6 +291,10 @@
     {
       "path": "crates/lintel-crash-reports/",
       "summary": "Completed report import, local queue and policy persistence, and an independent uploader process."
+    },
+    {
+      "path": "crates/lintel-observe/",
+      "summary": "Standalone Rust server in the Lintel repository: crash collection, native symbolication, stability dashboards, alerts and AI triage; not linked into desktop applications."
     }
   ],
   "templates": [

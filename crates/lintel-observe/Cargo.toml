@@ -1,0 +1,47 @@
+[package]
+name = "lintel-observe"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/looading/lintel"
+description = "Native crash observability server and console for Lintel, Electron and Crashpad"
+publish = false
+default-run = "lintel-observe"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["form","query"] }
+base64 = "0.22"
+bytes = "1"
+chrono = "0.4"
+flate2 = "1"
+fs2 = "0.4"
+futures-util = "0.3"
+hex = "0.4"
+maud = "0.27"
+minidump = "=0.28.1"
+minidump-processor = { version = "=0.28.1", default-features = false }
+minidump-unwind = "=0.28.1"
+multer = "3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls","json","multipart","stream"] }
+rusqlite = { version = "0.42", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+subtle = "2"
+symbolic = {version="12.18",features=["debuginfo","demangle","cfi"]}
+tempfile = "3"
+tokio = {version="1",features=["rt-multi-thread","macros","net","process","time","sync","io-util","signal"]}
+uuid = {version="1",features=["v4","v5"]}
+zip = {version="7",default-features=false,features=["deflate"]}
+
+[target.'cfg(unix)'.dependencies]
+rustix = {version="1",features=["process","fs"]}
+
+[profile.dev]
+debug = 0
+incremental = false

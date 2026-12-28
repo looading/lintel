@@ -22,7 +22,7 @@ repository = "https://github.com/looading/lintel"
 [workspace]
 resolver = "2"
 default-members = ["."]
-exclude = ["crates/lintel-build", "crates/lintel-cli", "crates/lintel-updater", "crates/lintel-desktop", "crates/lintel-crash", "crates/lintel-crash-reports", "crates/lintel-process", "vendor/iced", "vendor/iced/*"]
+exclude = ["crates/lintel-build", "crates/lintel-cli", "crates/lintel-updater", "crates/lintel-desktop", "crates/lintel-crash", "crates/lintel-crash-reports", "crates/lintel-observe", "crates/lintel-process", "vendor/iced", "vendor/iced/*"]
 members = [
   "crates/lintel-core",
   "crates/lintel-iced-widgets",
