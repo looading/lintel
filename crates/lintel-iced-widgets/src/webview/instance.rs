@@ -2,7 +2,7 @@ use super::{
   client::{
     ClientBuilder, ClientEventSubscriber, IcyClient, IcyClientState, NativeResponsePolicy, SubscriberDepositor,
   },
-  request::{IcyRequestContextHandler, RequestContextHandlerBuilder},
+  request::RequestContextHandlerBuilder,
   widget::{WebviewUiCommandOperation, WebviewUiStateOperation},
 };
 #[cfg(target_os = "macos")]
@@ -60,6 +60,9 @@ use tracing::{debug, error, trace, warn};
 use url::Url;
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+
+#[cfg(target_os = "windows")]
+pub(super) mod windows_native;
 
 pub(crate) const DEFAULT_MAX_WINDOWLESS_FRAME_RATE: i32 = 60;
 pub(crate) const DEFAULT_MIN_WINDOWLESS_FRAME_RATE: i32 = 30;
@@ -711,6 +714,10 @@ fn should_accept_message(
   current_launch_id: Option<LaunchId>,
   message: &CefMessage,
 ) -> bool {
+  if matches!(message, CefMessage::Create { .. }) {
+    // A second launch must not replace a live child or its in-flight parent lease.
+    return current_launch_id.is_none() && current_browser_id.is_none();
+  }
   if let CefMessage::Created { launch_id, .. } | CefMessage::CreationFailed(launch_id, _) = message {
     return current_browser_id.is_none() && current_launch_id == Some(*launch_id);
   }
@@ -718,12 +725,7 @@ fn should_accept_message(
   match (current_browser_id, message.browser_id()) {
     (Some(current_browser_id), Some(message_browser_id)) => current_browser_id == message_browser_id,
     (None, Some(_)) => false,
-    (Some(_), None) | (None, None) => {
-      matches!(
-        message,
-        CefMessage::Create { .. } | CefMessage::BeginFrame {} | CefMessage::None
-      )
-    }
+    (_, None) => matches!(message, CefMessage::BeginFrame {} | CefMessage::None),
   }
 }
 
@@ -871,40 +873,12 @@ impl LaunchId {
 }
 
 thread_local! {
-    static LAUNCHED_BROWSERS: RefCell<BTreeMap<LaunchId, IcyClientState>> = const { RefCell::new(BTreeMap::new()) };
     static WEBVIEW_STATES: RefCell<BTreeMap<BrowserId, IcyClientState>> = const { RefCell::new(BTreeMap::new()) };
-}
-
-pub(crate) fn launched_browsers() -> &'static std::thread::LocalKey<RefCell<BTreeMap<LaunchId, IcyClientState>>> {
-  debug_assert!(cef::currently_on(cef::sys::cef_thread_id_t::TID_UI.into()) == 1);
-  &LAUNCHED_BROWSERS
 }
 
 pub(crate) fn webview_states() -> &'static std::thread::LocalKey<RefCell<BTreeMap<BrowserId, IcyClientState>>> {
   debug_assert!(cef::currently_on(cef::sys::cef_thread_id_t::TID_UI.into()) == 1);
   &WEBVIEW_STATES
-}
-
-pub(crate) fn new_browser(launch_id: LaunchId, browser: IcyClientState) {
-  if let Err(err) = post_task_sync_ui!(move || {
-    launched_browsers().with_borrow_mut(|browsers| {
-      browsers.insert(launch_id, browser).inspect(|_| {
-        tracing::error!("unexpected browser already exists");
-      })
-    });
-  }) {
-    tracing::error!(?err, "cannot add new browser state");
-  }
-}
-
-pub(crate) fn new_webview(launch_id: LaunchId, browser_id: BrowserId) {
-  if let Err(err) = post_task_sync_ui!(move || {
-    if let Some((_, state)) = launched_browsers().with_borrow_mut(|browsers| browsers.remove_entry(&launch_id)) {
-      webview_states().with_borrow_mut(|states| states.insert(browser_id, state));
-    }
-  }) {
-    tracing::error!(?err, "cannot add new webview state");
-  }
 }
 
 pub(crate) fn remove_webview(browser_id: BrowserId) {
@@ -1151,6 +1125,8 @@ impl<T: JsHandler> JsActor<T> {
 pub struct CefBrowser {
   native_full_page: bool,
   native_child_detached: bool,
+  #[cfg(target_os = "windows")]
+  native_parent: Option<Arc<windows_native::NativePage>>,
   id: Option<BrowserId>,
   window_id: Option<window::Id>,
   browser: Option<cef::Browser>,
@@ -1360,6 +1336,15 @@ impl CefBrowser {
 
   // 销毁 browser 实例
   pub fn destroy(&mut self) {
+    #[cfg(target_os = "windows")]
+    if self.native_parent.is_some() {
+      // The CEF child is still using its parent. Keep the ID and the lease until Closed,
+      // including when destruction races the initial Created callback.
+      if let Err(error) = self.request_windows_native_close() {
+        tracing::error!(%error, "cannot queue native CEF close");
+      }
+      return;
+    }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     if let Some(browser_id) = self.id {
       unregister_browser_drop_target(browser_id);
@@ -1770,6 +1755,8 @@ impl CefBrowser {
     Self {
       native_full_page: false,
       native_child_detached: false,
+      #[cfg(target_os = "windows")]
+      native_parent: None,
       id: None,
       window_id: None,
       display_info: Arc::new(ArcSwapOption::const_empty()),
@@ -1815,8 +1802,8 @@ impl CefBrowser {
     }
   }
 
-  /// A windowed, full-content CEF child NSView. No OSR widget receives or forwards input.
-  #[cfg(target_os = "macos")]
+  /// A full-content CEF child NSView or HWND. The child handles its own input.
+  #[cfg(any(target_os = "macos", target_os = "windows"))]
   pub fn new_native_full_page() -> Self {
     Self {
       native_full_page: true,
@@ -2270,6 +2257,23 @@ fn adjust_windowless_frame_rate(current: i32, delta: i32) -> i32 {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn only_the_current_launch_can_fail_or_release_its_parent() {
+    let first = LaunchId::unique();
+    let next = LaunchId::unique();
+    let create = CefMessage::Create {
+      window_id: window::Id::unique(),
+      config: WebviewConfig::default(),
+    };
+    let failed = CefMessage::CreationFailed(first, "parent closed");
+    assert!(should_accept_message(None, None, &create));
+    assert!(!should_accept_message(None, Some(first), &create));
+    assert!(!should_accept_message(Some(BrowserId::new(1)), Some(first), &create));
+    assert!(should_accept_message(None, Some(first), &failed));
+    assert!(!should_accept_message(None, Some(next), &failed));
+    assert!(!should_accept_message(Some(BrowserId::new(1)), Some(first), &failed));
+  }
 
   #[test]
   fn native_ingress_generation_legacy_constructor_does_not_trust_json_metadata() {
@@ -2773,13 +2777,59 @@ impl CefBrowser {
     launch_id: LaunchId,
     build: impl Fn(DisplayInfo) -> LaunchConfig + Send + 'static,
   ) -> Task<CefMessage> {
-    get_display_info(window_id).map(move |info| match info {
-      Ok(info) => Self::launch_webview(build(info), None),
-      Err(_) => CefMessage::CreationFailed(launch_id, "host window handle unavailable"),
-    })
+    get_display_info(window_id)
+      .collect()
+      .map(move |mut results| match results.pop() {
+        Some(Ok(info)) => Self::launch_webview(build(info), None),
+        _ => CefMessage::CreationFailed(launch_id, "host window handle unavailable"),
+      })
   }
 
   fn launch_webview(config: LaunchConfig, native_bounds: Option<cef::Rect>) -> CefMessage {
+    let Some(mut context) = Self::request_context(&config, None) else {
+      return CefMessage::CreationFailed(config.launch_id, "CEF refused to create the page request context");
+    };
+    Self::launch_in_context(config, native_bounds, &mut context)
+  }
+
+  fn request_context(config: &LaunchConfig, ready: Option<oneshot::Sender<()>>) -> Option<cef::RequestContext> {
+    let request_cache_path = super::init::request_context_cache_path(
+      config.session_path.as_ref().map(|path| path.as_std_path()),
+      &lintel_lib_env::LintelEnv::cef_user_data_path(),
+    );
+    let settings = RequestContextSettings {
+      cache_path: request_cache_path
+        .as_ref()
+        .map(|path| CefString::from(path.to_string_lossy().as_ref()))
+        .unwrap_or_default(),
+      persist_session_cookies: config.persist_session_cookies as _,
+      ..Default::default()
+    };
+    let context = cef::request_context_create_context(
+      Some(&settings),
+      Some(&mut RequestContextHandlerBuilder::build(
+        ready,
+        config.enable_safe_link,
+        config.lifecycle.clone(),
+      )),
+    )?;
+    let actual = context.cache_path();
+    let raw: Option<&cef::sys::_cef_string_utf16_t> = (&actual).into();
+    // A null userfree pointer is the valid empty/incognito path, not invalid UTF-16.
+    tracing::info!(
+      launch_id = ?config.launch_id,
+      memory_only = super::init::memory_only_contexts(),
+      cache_path_is_empty = raw.is_none_or(|value| value.length == 0),
+      "CEF request context storage selected"
+    );
+    Some(context)
+  }
+
+  fn launch_in_context(
+    config: LaunchConfig,
+    native_bounds: Option<cef::Rect>,
+    context: &mut cef::RequestContext,
+  ) -> CefMessage {
     // 先调用一次来初始化缓存
     let _ = get_max_windowless_frame_rate();
 
@@ -2790,19 +2840,17 @@ impl CefBrowser {
       device_scale_factor,
       as_js_runner,
       partition_key,
-      persist_session_cookies,
       screen_info,
       preload,
       lifecycle,
       raw_handle,
-      session_path,
       hw_view,
       popup_view,
       is_gpu_rendering,
-      enable_safe_link,
       document_start_scripts,
 
       frame_rate,
+      ..
     } = config;
     let max_frame_rate = get_cached_max_windowless_frame_rate();
     let screen_refresh_rate = screen_info.as_ref().and_then(|i| i.refresh_rate.map(|r| r as i32));
@@ -2835,67 +2883,25 @@ impl CefBrowser {
       #[cfg(not(target_os = "windows"))]
       native_window: None,
     });
-    let IcyClient {
-      state,
-      subscribers,
-      lifecycle,
-    } = client;
+    let IcyClient { subscribers } = client;
 
-    let windowinfo = cef::WindowInfo {
-      windowless_rendering_enabled: true as _,
-      shared_texture_enabled: shared_texture_enabled() as _,
-      //external_begin_frame_enabled: true as _,
-      #[cfg(target_os = "windows")]
-      parent_window: cef::sys::HWND(raw_handle.handle() as *mut _),
-      #[cfg(target_os = "macos")]
-      parent_view: raw_handle.handle().as_ptr().cast(),
-      runtime_style: cef::sys::cef_runtime_style_t::CEF_RUNTIME_STYLE_ALLOY.into(),
-      #[cfg(target_os = "macos")]
-      hidden: as_js_runner as _,
-      ..Default::default()
-    };
+    #[cfg(target_os = "windows")]
+    let parent = cef::sys::HWND(raw_handle.handle() as *mut _);
     #[cfg(target_os = "macos")]
-    let windowinfo = match native_bounds.as_ref() {
-      Some(bounds) => cef::WindowInfo {
-        runtime_style: cef::RuntimeStyle::ALLOY,
-        ..Default::default()
-      }
-      .set_as_child(raw_handle.handle().as_ptr().cast(), bounds),
-      None => windowinfo,
-    };
-
-    let request_cache_path = super::init::request_context_cache_path(
-      session_path.as_ref().map(|path| path.as_std_path()),
-      &lintel_lib_env::LintelEnv::cef_user_data_path(),
-    );
-    let request_context_settings = RequestContextSettings {
-      cache_path: request_cache_path
-        .as_ref()
-        .map(|path| CefString::from(path.to_string_lossy().as_ref()))
-        .unwrap_or_default(),
-      persist_session_cookies: persist_session_cookies as _,
+    let parent = raw_handle.handle().as_ptr().cast();
+    let alloy = cef::WindowInfo {
+      runtime_style: cef::RuntimeStyle::ALLOY,
       ..Default::default()
     };
-    let mut context = cef::request_context_create_context(
-      Some(&request_context_settings),
-      Some(&mut RequestContextHandlerBuilder::build(
-        IcyRequestContextHandler {},
-        enable_safe_link,
-        lifecycle,
-      )),
-    );
-    if let Some(context) = context.as_ref() {
-      let actual = context.cache_path();
-      let raw: Option<&cef::sys::_cef_string_utf16_t> = (&actual).into();
-      // A null userfree pointer is the valid empty/incognito path, not invalid UTF-16.
-      let cache_path_is_empty = raw.is_none_or(|value| value.length == 0);
-      tracing::info!(
-        ?launch_id,
-        memory_only = super::init::memory_only_contexts(),
-        cache_path_is_empty,
-        "CEF request context storage selected"
-      );
-    }
+    let windowinfo = match native_bounds.as_ref() {
+      Some(bounds) => alloy.set_as_child(parent, bounds),
+      None => cef::WindowInfo {
+        shared_texture_enabled: shared_texture_enabled() as _,
+        #[cfg(target_os = "macos")]
+        hidden: as_js_runner as _,
+        ..alloy.set_as_windowless(parent)
+      },
+    };
 
     let browser_settings = cef::BrowserSettings {
       default_encoding: "utf-8".into(),
@@ -2931,14 +2937,14 @@ impl CefBrowser {
     let mut client = ClientBuilder::build(handlers);
     let url = cef::CefString::from(url.as_str());
     let created = if native_bounds.is_some() {
-      // Called within window::run, while the borrowed parent view and its size are both current.
+      // Always on CEF TID_UI: AppKit lends its view here; Win32 retains the Iced parent.
       cef::browser_host_create_browser_sync(
         Some(&windowinfo),
         Some(&mut client),
         Some(&url),
         Some(&browser_settings),
         dict.as_mut(),
-        context.as_mut(),
+        Some(context),
       )
       .is_some()
     } else {
@@ -2948,16 +2954,12 @@ impl CefBrowser {
         Some(&url),
         Some(&browser_settings),
         dict.as_mut(),
-        context.as_mut(),
+        Some(context),
       ) == 1
     };
     if !created {
       tracing::error!("cannot create browser");
       return CefMessage::CreationFailed(launch_id, "CEF refused to create the browser");
-    }
-
-    if let Some(state) = state {
-      new_browser(launch_id, state);
     }
 
     // Deposit the subscriber via the oneshot sender; the iced subscription stream
@@ -3070,6 +3072,8 @@ impl CefBrowser {
         (CefAction::ContextMenuChanged(browser_id), Task::none())
       }
       CefMessage::CreationFailed(_, reason) => {
+        #[cfg(target_os = "windows")]
+        self.native_parent.take();
         self.subscription_id = None;
         if let Ok(mut sender) = self.subscriber_depositor.lock() {
           sender.take();
@@ -3115,8 +3119,11 @@ impl CefBrowser {
           )
         };
 
+        let native_full_page = self.native_full_page;
         let make_launch = move |display_info: DisplayInfo| {
-          browser_display_info.swap(Some(Arc::new(display_info.clone())));
+          if !native_full_page {
+            browser_display_info.store(Some(Arc::new(display_info.clone())));
+          }
           let DisplayInfo {
             window_id,
             screen_info,
@@ -3215,8 +3222,14 @@ impl CefBrowser {
         } else {
           Self::launch_osr(window_id, launch_id, make_launch)
         };
-        #[cfg(not(target_os = "macos"))]
-        let launch_webview = Self::launch_osr(window_id, launch_id, make_launch);
+        #[cfg(target_os = "windows")]
+        let launch_webview = if self.native_full_page {
+          let page = Arc::new(windows_native::NativePage::default());
+          self.native_parent = Some(page.clone());
+          page.launch(window_id, launch_id, make_launch)
+        } else {
+          Self::launch_osr(window_id, launch_id, make_launch)
+        };
 
         (CefAction::None, Task::batch([launch_webview, client_events]))
       }
@@ -3239,6 +3252,11 @@ impl CefBrowser {
       }
 
       CefMessage::BoundsChanged(browser_id, bounds) => {
+        #[cfg(target_os = "windows")]
+        if let Some(page) = &self.native_parent {
+          page.sync_bounds(browser_id);
+          return (CefAction::None, Task::none());
+        }
         let previous_bounds = self.bounds;
         trace!(
           ?browser_id,
@@ -3270,6 +3288,18 @@ impl CefBrowser {
         tracing::info!(?launch_id, ?browser_id, "browser created");
         self.set_browser_id(browser_id);
         if self.native_full_page {
+          #[cfg(target_os = "windows")]
+          if let Some(page) = &self.native_parent {
+            if page.close_after_create() {
+              if let Err(error) = self.request_windows_native_close() {
+                tracing::error!(%error, "cannot close newly created native CEF child");
+              }
+            } else {
+              // Catch a resize or activation that preceded the Created subscription.
+              page.sync_bounds(browser_id);
+              page.focus_if_parent_focused(browser_id);
+            }
+          }
           return (CefAction::Created(browser_id, js_call_rx), Task::none());
         }
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -3283,8 +3313,12 @@ impl CefBrowser {
       }
       CefMessage::Closed(browser_id) => {
         if Some(browser_id) == self.browser_id() {
+          #[cfg(target_os = "windows")]
+          self.native_parent.take();
           #[cfg(any(target_os = "windows", target_os = "macos"))]
-          unregister_browser_drop_target(browser_id);
+          if !self.native_full_page {
+            unregister_browser_drop_target(browser_id);
+          }
           self.id = None;
           self.view.store(None);
           self.browser = None;
@@ -3452,6 +3486,11 @@ impl CefBrowser {
       }
       CefMessage::KeyEvent(browser_id, event) => (CefAction::None, Task::none()),
       CefMessage::Rescaled(browser_id, scale_factor) => {
+        #[cfg(target_os = "windows")]
+        if let Some(page) = &self.native_parent {
+          page.sync_bounds(browser_id);
+          return (CefAction::None, Task::none());
+        }
         rescale(browser_id, scale_factor);
         if let Some(info) = self.display_info.load().clone() {
           self.display_info.store(Some(Arc::new(DisplayInfo {
@@ -3514,6 +3553,18 @@ impl CefBrowser {
         (CefAction::None, Task::none())
       }
       CefMessage::UiCommand(command) => {
+        #[cfg(target_os = "windows")]
+        if let Some(page) = &self.native_parent {
+          if let WebviewUiCommand::SetWebviewFocus {
+            browser_id,
+            focused: true,
+            ..
+          } = command
+          {
+            page.focus_if_parent_focused(browser_id);
+          }
+          return (CefAction::None, Task::none());
+        }
         if matches!(command, WebviewUiCommand::SetWebviewFocus { focused: false, .. }) {
           self.focused_node = None;
           self.caret_offset = None;
@@ -3735,7 +3786,14 @@ impl CefBrowser {
     let Some(browser_id) = self.browser_id() else {
       return Subscription::none();
     };
-    iced::advanced::subscription::from_recipe(WebviewUiCommandRx { browser_id })
+    let commands = iced::advanced::subscription::from_recipe(WebviewUiCommandRx { browser_id });
+    #[cfg(target_os = "windows")]
+    if self.native_full_page
+      && let Some(window) = self.window_id
+    {
+      return Subscription::batch([commands, windows_native::window_events(window, browser_id)]);
+    }
+    commands
   }
 }
 

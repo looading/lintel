@@ -110,6 +110,9 @@ tracing-subscriber.workspace = true
 url.workspace = true
 lintel-shared-data.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows.workspace = true
+
 [[example]]
 name = "webview"
 path = "examples/webview.rs"
@@ -117,6 +120,11 @@ required-features = ["public-cef"]
 
 [[example]]
 name = "native_full_page"
+required-features = ["public-cef"]
+
+[[example]]
+name = "windows_cef_entry"
+crate-type = ["cdylib"]
 required-features = ["public-cef"]
 
 [[example]]

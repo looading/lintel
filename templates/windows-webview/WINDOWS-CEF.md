@@ -55,8 +55,11 @@ cargo build --lib --release --target x86_64-pc-windows-msvc
 This command is a build prerequisite, not a recorded successful native link.
 Upstream CEF's own build tooling controls SDK lookup; do not rely on an automatic
 SDK download as provenance validation. `cef/dox` is intentionally absent from the
-default feature set. ARM64/x86 builds require their own exact matching SDK and
-separate target/runtime acceptance.
+default feature set. Each architecture requires its own exact matching SDK and
+separate runtime acceptance. The pinned cef-rs `348fef2` also fails its
+`i686-pc-windows-msvc` API check (missing wrapper macros and incompatible
+`stdcall`/`C` callbacks). A verified windows32 SDK archive does not make this
+starter buildable for x86.
 
 ## Official bootstrap layout
 
@@ -110,6 +113,20 @@ startup from an unrelated working directory, actual CPU-rendered frames,
 input/IME, popup placement, resizing, renderer recovery, complete shutdown, and
 native subprocess sandbox state. `packaging_enabled` remains false until the
 full distribution/runtime contract has been separately accepted.
+
+## Compare CPU OSR with a native child window
+
+Once the verified bootstrap layout is runnable, `App.exe` uses CPU OSR by
+default. `App.exe --native-full-page` runs the same page and bridge inside a
+CEF child HWND. The application can also opt individual labels in by calling
+`.native_full_page(label)`. Keep OSR for Iced overlays or Iced screenshots.
+
+In both modes try typing, composing text with an IME, resizing, minimizing,
+restoring and closing the window; move between monitors with different scale
+factors. The Windows framework repository also has a `windows_cef_entry`
+example DLL with a `--smoke` scenario for the bridge, resize and close/reopen.
+Neither this option nor the API-only check changes the packaging or sandbox
+acceptance status above.
 
 Sources: [pinned CEF sandbox ABI](https://github.com/chromiumembedded/cef/blob/dd46a37/include/cef_sandbox_win.h),
 [pinned GUI bootstrap](https://github.com/chromiumembedded/cef/blob/dd46a37/libcef_dll/bootstrap/bootstrap_win.cc),

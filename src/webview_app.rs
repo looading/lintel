@@ -207,7 +207,7 @@ impl WebviewApplication {
     self
   }
 
-  /// Opt a configured, full-window page into CEF's native child NSView (macOS pilot).
+  /// Opt a configured page into a full-window CEF child NSView (macOS) or HWND (experimental Windows).
   /// Other labels keep OSR. Iced overlays and `WebviewWindows::screenshot` do not include this view.
   /// Unknown labels and unsupported platforms return a startup error instead of silently changing mode.
   pub fn native_full_page(mut self, label: impl Into<String>) -> Self {
@@ -461,8 +461,8 @@ impl WebviewApplication {
       validate_pages(&self.windows)?;
     }
     ensure!(
-      self.native_pages.is_empty() || cfg!(target_os = "macos"),
-      "native_full_page currently requires macOS"
+      self.native_pages.is_empty() || cfg!(any(target_os = "macos", target_os = "windows")),
+      "native_full_page requires macOS or bootstrapped Windows CEF"
     );
     for label in &self.native_pages {
       ensure!(
@@ -958,13 +958,13 @@ impl WebviewWindows {
       .context("iced plugin service is unavailable")?;
     self.group.admit_reopen(label, |blueprint, instance| {
       let resources = blueprint.resources.upgrade().context("WebView host has stopped")?;
-      #[cfg(target_os = "macos")]
+      #[cfg(any(target_os = "macos", target_os = "windows"))]
       let mut browser = if blueprint.native_full_page {
         CefBrowser::new_native_full_page()
       } else {
         CefBrowser::new()
       };
-      #[cfg(not(target_os = "macos"))]
+      #[cfg(not(any(target_os = "macos", target_os = "windows")))]
       let mut browser = CefBrowser::new();
       // Commands/BridgeSession 已拥有期限、取消和一次性回复，不能再用 widget 的
       // legacy 15 秒计时器提前结束合法命令。该策略在 browser 创建前固定。
@@ -1234,6 +1234,14 @@ impl WebviewWindow {
       .change(&self.label, self.program_id, |instance| instance.close_requested = true);
     self.session.close();
     self.context.cancel_tasks(&TaskScope::Window(self.scope_id));
+    #[cfg(target_os = "windows")]
+    if self.browser.is_native_full_page() && matches!(self.state, BrowserState::Open | BrowserState::Closing) {
+      match self.browser.request_windows_native_close() {
+        Ok(()) => self.state = BrowserState::Closing,
+        Err(error) => tracing::error!(%error, "cannot request native CEF child close"),
+      }
+      return Task::none();
+    }
     match self.state {
       BrowserState::WaitingForWindow => {
         self.state = BrowserState::Closed;

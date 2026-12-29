@@ -1,6 +1,6 @@
 # WebView 呈现和回退
 
-原生试点适用于 macOS 上独占客户区的 CEF 页面。例如：
+原生呈现适用于独占窗口客户区的 CEF 页面。macOS 使用子 NSView；使用官方 bootstrap 的 Windows 项目可试用子 HWND：
 
 ```rust
 lintel::webview_app()
@@ -13,7 +13,7 @@ lintel::webview_app()
 
 | 需求 | 选择 |
 |---|---|
-| 普通表单、文档或视频占满一个窗口 | 原生子 NSView。CEF 处理输入、滚动、IME 和子视图缩放，不创建 OSR render handler。 |
+| 普通表单、文档或视频占满一个窗口 | 原生子窗口。不创建 OSR render handler，输入、滚动和 IME 交给 CEF。 |
 | 在网页前后交错绘制 Iced 控件、透明合成、或用 Iced 截取网页像素 | OSR（默认）。原生模式的 `WebviewWindows::screenshot` 明确返回错误，不会拿一张只有宿主背景的图当成结果。 |
 | 远程页面与桥能力 | 两种模式使用同一个 request context / navigation policy / bridge。呈现方式不会增加页面权限。 |
 
@@ -29,4 +29,29 @@ macOS OSR 每次重新打开 CEF IOSurface，复制到相同格式的宿主纹�
 
 原生启动失败通过 `WebviewWindowEvent::OpenFailed` 报告。直接穷举低层 `CefMessage` / `CefAction` 的调用方需处理新的 `CreationFailed`；普通 facade 应用无需修改。Windows 的共享 GPU 传输没有在此版本启用，见[单独的互操作研究](windows-osr-shared-texture.md)。
 
-**运行试点。** 用真实同版 SDK 构建 `cargo build --release --features public-cef --example native_full_page`，再 `lintel bundle --executable target/release/examples/native_full_page --name "Lintel WebView Pilot" --id dev.lintel.fullpage --cef-path "$CEF_PATH"`。普通启动可输入并与 Rust 交互；`--osr` 运行同一页面的 OSR 对照。测试时向包内主程序传 `--smoke`，会检查子视图层级、两次视口尺寸、Unicode 桥、关闭和重开；OSR 模式另外回读独立红/蓝标记，更新左标记后校验右侧未被覆盖。日常启动不用测试参数。
+**macOS 实机对照。** 用真实同版 SDK 构建 `cargo build --release --features public-cef --example native_full_page`，再 `lintel bundle --executable target/release/examples/native_full_page --name "Lintel WebView Pilot" --id dev.lintel.fullpage --cef-path "$CEF_PATH"`。普通启动可输入并与 Rust 交互；`--osr` 运行同一页面的 OSR 对照。测试时向包内主程序传 `--smoke`，会检查子视图层级、两次视口尺寸、Unicode 桥、关闭和重开；OSR 模式另外回读独立红/蓝标记，更新左标记后校验右侧未被覆盖。
+
+## Windows 实机对照
+
+普通 `windows-webview` starter 默认使用 CPU OSR；准备好[官方 bootstrap 与 SDK 布局](../templates/windows-webview/WINDOWS-CEF.md)后，传 `--native-full-page` 可在同一页面试用原生模式。父 HWND 由 Iced 持有，子 HWND 属于 CEF UI 线程。创建等页面请求上下文就绪后进行；resize、DPI 变化都会重新读取父窗口客户区大小。原生模式不需要打开 Windows OSR 的共享纹理。
+
+框架仓库另有[可自动核对的示例 DLL](../examples/windows_cef_entry.rs)，与 macOS 使用[同一测试页面](../examples/native_full_page/index.html)。在 Windows 用对应架构的真实 SDK 和 MSVC 构建：
+
+```powershell
+$env:CEF_PATH = 'C:\verified-sdk\cef'
+cargo build --locked --release --features public-cef --example windows_cef_entry --target x86_64-pc-windows-msvc
+```
+
+把 `target\x86_64-pc-windows-msvc\release\examples\windows_cef_entry.dll` 作为测试布局中的 `App.dll`，`App.exe` 必须是配套官方 bootstrap。此对照示例默认选择原生模式，`--osr` 选择 CPU OSR。在有桌面会话的机器分别执行：
+
+```powershell
+foreach ($mode in @('--smoke', '--smoke --osr')) {
+  $p = Start-Process 'C:\verified-pilot\App.exe' -ArgumentList $mode -PassThru
+  if (-not $p.WaitForExit(60000)) { throw "Pilot timed out: $mode (PID $($p.Id))" }
+  if ($p.ExitCode -ne 0) { throw "Pilot failed: $mode, exit $($p.ExitCode)" }
+}
+```
+
+原生对照检查 `CefBrowserWindow` 是本进程宿主的直接子窗口、页面尺寸随客户区变化、Unicode 命令有回复、Iced 截图返回明确错误，以及关闭后以新实例重开。OSR 对照要求没有该子 HWND，并验证左右色块的实际截图。还需手工验收跨不同 DPI 显示器移动、中文 IME 候选窗、最小化恢复和原生关闭按钮。API-only 编译和独立 HWND 测试均不验证 CEF 加载或子进程沙箱；Windows CEF 打包仍未开放。
+
+目前 `x86_64-pc-windows-msvc` 和 `aarch64-pc-windows-msvc` 已通过示例 DLL 的 API-only 交叉检查。32 位 `i686-pc-windows-msvc` 卡在锁定的 `cef-rs`：生成绑定缺少包装宏，且若干回调的 `stdcall` 与 `C` ABI 不匹配。该限制针对 CEF 应用，与 windows32 SDK 归档校验和普通原生应用的 PE 打包能力分别记录。

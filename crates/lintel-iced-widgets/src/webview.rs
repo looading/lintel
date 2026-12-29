@@ -1,5 +1,5 @@
 #[cfg(all(feature = "public-cef", not(any(target_os = "macos", target_os = "windows"))))]
-compile_error!("public-cef currently supports macOS and bootstrapped Windows CPU OSR only");
+compile_error!("public-cef currently supports macOS and bootstrapped Windows only");
 
 #[cfg(feature = "public-cef")]
 const _: () = assert!(
