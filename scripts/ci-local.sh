@@ -131,7 +131,8 @@ test_root() {
   run_cargo "first-party workspace default tests" \
     test --locked --workspace --exclude lintel-iced-widgets
   run_cargo "root agent feature tests" test --locked --lib --features agent
-  run_cargo "root services feature tests" test --locked --lib --features services
+  run_cargo "root services tests and performance smoke example build" \
+    test --locked --lib --example performance_smoke --features services
 }
 
 test_root_platform() {

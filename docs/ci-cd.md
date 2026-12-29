@@ -1,6 +1,6 @@
 # 本地 CI 与 GitHub Actions
 
-Lintel 的 Cargo 工作区由根包、13 个根 workspace 成员和 7 个独立 workspace 组成。为了避免并发 Cargo 进程和错误的目标目录，本地与 CI 都按顺序执行，并在支持时使用 `--locked`。
+Lintel 的 CI 覆盖根包、13 个根 workspace 成员，以及下文列出的独立 crate。为了避免并发 Cargo 进程和错误的目标目录，本地与 CI 都按顺序执行，并在支持时使用 `--locked`。
 
 ## 本地入口
 
@@ -48,10 +48,10 @@ scripts/ci-local.sh process
 
 `.github/workflows/ci.yml` 包含两类任务：
 
-1. **Fast gate（Ubuntu）**：格式、文档、指标分析器、JS bridge、发布脚本自测、依赖边界，以及第一方 workspace 成员和根包 agent/services 测试。
+1. **Fast gate（Ubuntu）**：格式、文档、指标分析器、JS bridge、发布脚本自测、依赖边界，以及第一方 workspace 成员和根包 agent/services 测试。`services` 测试同时编译 `performance_smoke` 示例；真实窗口仍由 `perf-smoke` 单独运行。
 2. **Regression matrix（Ubuntu/macOS/Windows）**：顺序运行根包测试、平台特性和独立 workspace 测试。
 
-缓存使用 `Swatinem/rust-cache`，分别覆盖根目录和所有独立 workspace 的 target 目录。缓存 key 包含固定工具链日期。失败时上传 `build/**` 等非 target 制品；不会缓存或上传完整 `target/`。
+缓存使用 `Swatinem/rust-cache`，分别覆盖根目录和所有独立 workspace 的 target 目录。缓存 key 包含固定工具链日期。快检失败时可从 `lintel-quick-failure-artifacts` 下载 `ci-quick.log`；矩阵日志见各作业的测试步骤。
 
 ## 独立 workspace
 
@@ -63,6 +63,7 @@ scripts/ci-local.sh process
 - `crates/lintel-crash-reports`
 - `crates/lintel-desktop`
 - `crates/lintel-desktop/native-platform`
+- `crates/lintel-observe`（在 Linux 和 macOS 上测试）
 - `crates/lintel-process`
 - `crates/lintel-updater`
 

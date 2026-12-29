@@ -43,6 +43,7 @@
     "crates/lintel-desktop/native-platform/SAFETY.md",
     "crates/lintel-desktop/README.md",
     "crates/lintel-crash/README.md",
+    "crates/lintel-observe/README.md",
     "crates/lintel-process/README.md",
     "crates/lintel-process/Cargo.lock",
     "crates/lintel-process/tests/protocol/Cargo.toml",
